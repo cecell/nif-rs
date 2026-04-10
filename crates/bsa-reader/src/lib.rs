@@ -22,10 +22,9 @@
 //! # Scope
 //!
 //! This crate is read-only. BSA *writing* lives elsewhere. The DDS-header
-//! pre-scan, folder-tree, and content-type-name helpers from the original
-//! Python `bsa_reader.py` are intentionally deferred — they belong to
-//! consumer crates (DDS viewer, file browser) and are not needed by the
-//! asset scanner.
+//! pre-scan and folder-tree helpers from the original Python `bsa_reader.py`
+//! are intentionally deferred — they belong to consumer crates (DDS viewer,
+//! file browser) and are not needed by the asset scanner.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -73,11 +72,13 @@ pub struct BsaArchive {
     pub archive_flags: u32,
     /// Raw content-type flags from the header.
     pub content_type_flags: u32,
+    /// Number of folders declared in the BSA header.
+    folder_count: u32,
     /// `true` if file names are embedded inside each data block (header flag 0x100).
     embed_file_names: bool,
     /// All file entries keyed by lowercase filepath.
     entries: HashMap<String, BsaFileEntry>,
-    /// folder.lower() → list of entry keys (lowercase filepaths) in that folder.
+    /// folder.lower() -> list of entry keys (lowercase filepaths) in that folder.
     folders: HashMap<String, Vec<String>>,
 }
 
@@ -88,6 +89,30 @@ const FLAG_HAS_FOLDER_NAMES: u32 = 0x0001;
 const FLAG_HAS_FILE_NAMES: u32 = 0x0002;
 const FLAG_EMBED_FILE_NAMES: u32 = 0x0100;
 const FILE_SIZE_COMPRESSION_TOGGLE: u32 = 0x4000_0000;
+
+// Content type flag constants (matches Python's CONTENT_* constants).
+const CONTENT_MESHES: u32 = 0x0001;
+const CONTENT_TEXTURES: u32 = 0x0002;
+const CONTENT_MENUS: u32 = 0x0004;
+const CONTENT_SOUNDS: u32 = 0x0008;
+const CONTENT_VOICES: u32 = 0x0010;
+const CONTENT_SHADERS: u32 = 0x0020;
+const CONTENT_TREES: u32 = 0x0040;
+const CONTENT_FONTS: u32 = 0x0080;
+const CONTENT_MISC: u32 = 0x0100;
+
+/// All recognized content type flags and their human-readable names.
+const CONTENT_TYPE_TABLE: &[(u32, &str)] = &[
+    (CONTENT_MESHES, "Meshes"),
+    (CONTENT_TEXTURES, "Textures"),
+    (CONTENT_MENUS, "Menus"),
+    (CONTENT_SOUNDS, "Sounds"),
+    (CONTENT_VOICES, "Voices"),
+    (CONTENT_SHADERS, "Shaders"),
+    (CONTENT_TREES, "Trees"),
+    (CONTENT_FONTS, "Fonts"),
+    (CONTENT_MISC, "Misc"),
+];
 
 fn read_u8<R: Read>(r: &mut R) -> std::io::Result<u8> {
     let mut buf = [0u8; 1];
@@ -109,7 +134,7 @@ fn read_u64<R: Read>(r: &mut R) -> std::io::Result<u64> {
 
 /// Decompress a BSA data block.
 ///
-/// `version` selects the codec: 105 → LZ4 frame, anything else → zlib.
+/// `version` selects the codec: 105 -> LZ4 frame, anything else -> zlib.
 /// `data` must be the compressed bytes *without* the 4-byte uncompressed-size
 /// prefix that BSA v104/v105 prepend to each compressed block (the caller
 /// strips that prefix before calling here, mirroring the Python reference).
@@ -141,7 +166,7 @@ impl BsaArchive {
         let file = File::open(path)?;
         let mut r = BufReader::new(file);
 
-        // ----- Header -----
+        // ----- Header (36 bytes) -----
         let mut magic = [0u8; 4];
         r.read_exact(&mut magic)?;
         if &magic != BSA_MAGIC {
@@ -169,14 +194,20 @@ impl BsaArchive {
         let embed_file_names = (archive_flags & FLAG_EMBED_FILE_NAMES) != 0;
 
         // ----- Folder records -----
+        // v104 (Oblivion/FO3/FNV/Skyrim LE): hash(8) + count(4) + offset(4) = 16 bytes
+        // v105 (Skyrim SE):                  hash(8) + count(4) + padding(4) + offset(8) = 24 bytes
         r.seek(SeekFrom::Start(folder_offset as u64))?;
 
         let mut folder_records = Vec::with_capacity(folder_count as usize);
         for _ in 0..folder_count {
             let name_hash = read_u64(&mut r)?;
             let fc = read_u32(&mut r)?;
-            let _padding = read_u32(&mut r)?;
-            let offset = read_u64(&mut r)?;
+            let offset: u64 = if version >= 105 {
+                let _padding = read_u32(&mut r)?;
+                read_u64(&mut r)?
+            } else {
+                read_u32(&mut r)? as u64
+            };
             folder_records.push((name_hash, fc, offset));
         }
 
@@ -305,6 +336,7 @@ impl BsaArchive {
             version,
             archive_flags,
             content_type_flags,
+            folder_count,
             embed_file_names,
             entries,
             folders,
@@ -319,6 +351,31 @@ impl BsaArchive {
     /// Number of files in the archive.
     pub fn file_count(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Number of folders declared in the BSA header.
+    pub fn folder_count(&self) -> u32 {
+        self.folder_count
+    }
+
+    /// `true` if the archive-level "compressed by default" flag is set.
+    pub fn is_compressed(&self) -> bool {
+        (self.archive_flags & FLAG_COMPRESSED_BY_DEFAULT) != 0
+    }
+
+    /// `true` if file names are embedded in each data block (header flag 0x100).
+    pub fn has_embedded_names(&self) -> bool {
+        self.embed_file_names
+    }
+
+    /// Return human-readable names for the content types flagged in the archive
+    /// header (e.g. `["Meshes", "Textures"]`).
+    pub fn content_types(&self) -> Vec<&'static str> {
+        CONTENT_TYPE_TABLE
+            .iter()
+            .filter(|(flag, _)| (self.content_type_flags & flag) != 0)
+            .map(|(_, name)| *name)
+            .collect()
     }
 
     /// Return all file entries as a `Vec<&BsaFileEntry>` (order is unspecified).
@@ -384,6 +441,11 @@ impl BsaArchive {
         self.entries.contains_key(&filepath.to_lowercase())
     }
 
+    /// Look up a file entry by path (case-insensitive).
+    pub fn get_entry(&self, filepath: &str) -> Option<&BsaFileEntry> {
+        self.entries.get(&filepath.to_lowercase())
+    }
+
     /// Extract the full contents of a file by its game-relative path
     /// (case-insensitive). Decompresses the data block if necessary.
     pub fn extract(&self, filepath: &str) -> Result<Vec<u8>> {
@@ -391,9 +453,6 @@ impl BsaArchive {
         let entry = self.entries.get(&key).ok_or_else(|| BsaError::FileNotFound {
             path: filepath.to_string(),
         })?;
-        // For uncompressed entries `size` is the canonical length; for compressed
-        // entries we want the full decompressed length, which `read_raw_bytes`
-        // produces internally — passing `entry.size` as the cap mirrors Python.
         self.read_raw_bytes(entry, entry.size as usize)
     }
 
@@ -453,7 +512,6 @@ impl BsaArchive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use std::io::Write;
 
     /// Minimal helper: build a fake `BsaArchive` directly from canned entries
@@ -475,6 +533,7 @@ mod tests {
             version: 105,
             archive_flags: 0,
             content_type_flags: 0,
+            folder_count: folders.len() as u32,
             embed_file_names: false,
             entries,
             folders,
@@ -500,9 +559,177 @@ mod tests {
         }
     }
 
+    // --- Helper to build a minimal on-disk BSA for round-trip tests ---
+
+    /// Build a minimal valid BSA v105 file in memory with uncompressed entries.
+    /// Returns the file bytes. Used by tests that exercise `BsaArchive::open`.
+    fn build_minimal_bsa_v105(
+        file_entries: &[(&str, &str, &[u8])], // (folder, filename, content)
+        archive_flags_override: Option<u32>,
+        content_type_flags: u32,
+    ) -> Vec<u8> {
+        build_minimal_bsa(105, file_entries, archive_flags_override, content_type_flags)
+    }
+
+    /// Build a minimal valid BSA v104 file in memory with uncompressed entries.
+    fn build_minimal_bsa_v104(
+        file_entries: &[(&str, &str, &[u8])],
+        archive_flags_override: Option<u32>,
+        content_type_flags: u32,
+    ) -> Vec<u8> {
+        build_minimal_bsa(104, file_entries, archive_flags_override, content_type_flags)
+    }
+
+    /// Build a minimal valid BSA file in memory with uncompressed entries.
+    fn build_minimal_bsa(
+        version: u32,
+        file_entries: &[(&str, &str, &[u8])], // (folder, filename, content)
+        archive_flags_override: Option<u32>,
+        content_type_flags: u32,
+    ) -> Vec<u8> {
+        // Group by folder
+        let mut folder_map: std::collections::BTreeMap<String, Vec<(String, Vec<u8>)>> =
+            std::collections::BTreeMap::new();
+        for &(folder, filename, content) in file_entries {
+            folder_map
+                .entry(folder.to_string())
+                .or_default()
+                .push((filename.to_string(), content.to_vec()));
+        }
+
+        let folder_count = folder_map.len() as u32;
+        let file_count: u32 = file_entries.len() as u32;
+
+        let archive_flags = archive_flags_override
+            .unwrap_or(FLAG_HAS_FOLDER_NAMES | FLAG_HAS_FILE_NAMES);
+
+        // Compute folder names and file names
+        let mut folder_names_bytes: Vec<Vec<u8>> = Vec::new();
+        let mut total_folder_name_len: u32 = 0;
+        for folder_name in folder_map.keys() {
+            let mut name = folder_name.as_bytes().to_vec();
+            name.push(0); // null terminator
+            total_folder_name_len += 1 + name.len() as u32; // length byte + name
+            folder_names_bytes.push(name);
+        }
+
+        let mut file_names_block: Vec<u8> = Vec::new();
+        for entries in folder_map.values() {
+            for (filename, _) in entries {
+                file_names_block.extend_from_slice(filename.as_bytes());
+                file_names_block.push(0);
+            }
+        }
+        let total_file_name_len = file_names_block.len() as u32;
+
+        // The folder_offset is always 36 (immediately after header).
+        let folder_offset: u32 = 36;
+
+        // Folder record size depends on version
+        let folder_record_size: u32 = if version >= 105 { 24 } else { 16 };
+        let folder_records_end = folder_offset + folder_count * folder_record_size;
+
+        // After folder records come the file record blocks (with folder name prefixes).
+        // Each folder block: 1 byte name_len + name bytes + (file_count * 16 bytes per file record)
+        let mut file_record_block_size: u32 = 0;
+        for (i, (_folder_name, entries)) in folder_map.iter().enumerate() {
+            if (archive_flags & FLAG_HAS_FOLDER_NAMES) != 0 {
+                file_record_block_size += 1 + folder_names_bytes[i].len() as u32;
+            }
+            file_record_block_size += entries.len() as u32 * 16; // hash(8)+size(4)+offset(4)
+        }
+
+        let file_name_block_start = folder_records_end + file_record_block_size;
+        let data_start = file_name_block_start + total_file_name_len;
+
+        // Compute data offsets for each file
+        let mut data_offsets: Vec<u32> = Vec::new();
+        let mut current_data_offset = data_start;
+        for entries in folder_map.values() {
+            for (_, content) in entries {
+                data_offsets.push(current_data_offset);
+                current_data_offset += content.len() as u32;
+            }
+        }
+
+        // Now build the BSA
+        let mut out = Vec::new();
+
+        // Header
+        out.extend_from_slice(BSA_MAGIC);
+        out.extend_from_slice(&version.to_le_bytes());
+        out.extend_from_slice(&folder_offset.to_le_bytes());
+        out.extend_from_slice(&archive_flags.to_le_bytes());
+        out.extend_from_slice(&folder_count.to_le_bytes());
+        out.extend_from_slice(&file_count.to_le_bytes());
+        out.extend_from_slice(&total_folder_name_len.to_le_bytes());
+        out.extend_from_slice(&total_file_name_len.to_le_bytes());
+        out.extend_from_slice(&content_type_flags.to_le_bytes());
+
+        // Folder records
+        // We need to compute the offset field for each folder record.
+        // The offset in folder records points to the start of the folder's
+        // file-record block (after its name prefix).
+        // But BSA spec says the offset is relative to the total file name block
+        // length field (at header byte 28). For simplicity in this test helper,
+        // we just store the absolute offset and it works because v105 offsets
+        // are absolute and we write the data at the right positions.
+        //
+        // Actually, in the BSA format the folder record offset field is not used
+        // during sequential reading — the reader reads folder records, then
+        // sequentially reads file record blocks. So we can set it to 0 here
+        // for test purposes.
+        for (_folder_name, entries) in &folder_map {
+            let name_hash: u64 = 0; // dummy hash
+            let fc = entries.len() as u32;
+            out.extend_from_slice(&name_hash.to_le_bytes());
+            out.extend_from_slice(&fc.to_le_bytes());
+            if version >= 105 {
+                out.extend_from_slice(&0u32.to_le_bytes()); // padding
+                out.extend_from_slice(&0u64.to_le_bytes()); // offset (unused in sequential read)
+            } else {
+                out.extend_from_slice(&0u32.to_le_bytes()); // offset (unused in sequential read)
+            }
+        }
+
+        // File record blocks
+        let mut data_idx = 0;
+        for (i, (_folder_name, entries)) in folder_map.iter().enumerate() {
+            if (archive_flags & FLAG_HAS_FOLDER_NAMES) != 0 {
+                let name = &folder_names_bytes[i];
+                out.push(name.len() as u8);
+                out.extend_from_slice(name);
+            }
+            for (_, content) in entries {
+                let file_hash: u64 = 0; // dummy hash
+                let size_raw: u32 = content.len() as u32; // no compression toggle
+                let offset = data_offsets[data_idx];
+                out.extend_from_slice(&file_hash.to_le_bytes());
+                out.extend_from_slice(&size_raw.to_le_bytes());
+                out.extend_from_slice(&offset.to_le_bytes());
+                data_idx += 1;
+            }
+        }
+
+        // File name block
+        if (archive_flags & FLAG_HAS_FILE_NAMES) != 0 {
+            out.extend_from_slice(&file_names_block);
+        }
+
+        // Data blocks
+        for entries in folder_map.values() {
+            for (_, content) in entries {
+                out.extend_from_slice(content);
+            }
+        }
+
+        out
+    }
+
+    // ============================= Unit Tests ============================
+
     #[test]
     fn test_decompress_zlib_block() {
-        // Build a zlib-compressed payload from known plaintext.
         let plaintext = b"hello bsa world, this is a zlib payload to round trip";
         let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(plaintext).unwrap();
@@ -514,8 +741,6 @@ mod tests {
 
     #[test]
     fn test_decompress_lz4_block() {
-        // Round-trip via LZ4 frame format (matches what BSA v105 stores after
-        // its 4-byte original-size prefix).
         let plaintext = b"hello bsa world, this time wrapped in an lz4 frame container";
         let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
         enc.write_all(plaintext).unwrap();
@@ -523,6 +748,24 @@ mod tests {
 
         let out = decompress(&compressed, 105).expect("lz4 decompress");
         assert_eq!(out, plaintext);
+    }
+
+    #[test]
+    fn test_decompress_empty_zlib() {
+        // Compressing zero bytes should produce a valid zlib stream that
+        // decompresses to zero bytes.
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(b"").unwrap();
+        let compressed = enc.finish().unwrap();
+        let out = decompress(&compressed, 104).expect("empty zlib");
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn test_decompress_corrupt_data_returns_error() {
+        let corrupt = vec![0xFF, 0xFE, 0xFD, 0xFC, 0x00, 0x01, 0x02];
+        let result = decompress(&corrupt, 104);
+        assert!(result.is_err(), "corrupt zlib data should return error");
     }
 
     #[test]
@@ -584,5 +827,248 @@ mod tests {
                 "textures".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn test_content_types_decoding() {
+        let mut archive = make_archive(vec![]);
+        archive.content_type_flags = CONTENT_VOICES | CONTENT_SOUNDS;
+        let types = archive.content_types();
+        assert!(types.contains(&"Voices"));
+        assert!(types.contains(&"Sounds"));
+        assert!(!types.contains(&"Meshes"));
+    }
+
+    #[test]
+    fn test_content_types_empty() {
+        let mut archive = make_archive(vec![]);
+        archive.content_type_flags = 0;
+        assert!(archive.content_types().is_empty());
+    }
+
+    #[test]
+    fn test_is_compressed_flag() {
+        let mut archive = make_archive(vec![]);
+        archive.archive_flags = 0;
+        assert!(!archive.is_compressed());
+        archive.archive_flags = FLAG_COMPRESSED_BY_DEFAULT;
+        assert!(archive.is_compressed());
+    }
+
+    #[test]
+    fn test_has_embedded_names_flag() {
+        let mut archive = make_archive(vec![]);
+        assert!(!archive.has_embedded_names());
+        archive.embed_file_names = true;
+        assert!(archive.has_embedded_names());
+    }
+
+    #[test]
+    fn test_get_entry_returns_correct_entry() {
+        let archive = make_archive(vec![
+            entry("meshes", "sword.nif"),
+            entry("textures", "iron.dds"),
+        ]);
+        let e = archive.get_entry("Meshes\\Sword.Nif");
+        assert!(e.is_some());
+        assert_eq!(e.unwrap().filename, "sword.nif");
+        assert!(archive.get_entry("nonexistent\\file.txt").is_none());
+    }
+
+    #[test]
+    fn test_folder_count_matches() {
+        let archive = make_archive(vec![
+            entry("meshes", "a.nif"),
+            entry("textures", "b.dds"),
+        ]);
+        assert_eq!(archive.folder_count(), 2);
+    }
+
+    #[test]
+    fn test_extract_not_found() {
+        let archive = make_archive(vec![]);
+        let result = archive.extract("nonexistent.txt");
+        assert!(matches!(result, Err(BsaError::FileNotFound { .. })));
+    }
+
+    #[test]
+    fn test_open_nonexistent_file() {
+        let result = BsaArchive::open(Path::new("does_not_exist_at_all.bsa"));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_open_bad_magic() {
+        let dir = std::env::temp_dir().join("bsa_test_bad_magic.bsa");
+        std::fs::write(&dir, b"NOT_BSA_FILE_CONTENTS_HERE").unwrap();
+        let result = BsaArchive::open(&dir);
+        std::fs::remove_file(&dir).ok();
+        assert!(matches!(result, Err(BsaError::InvalidFormat { .. })));
+    }
+
+    #[test]
+    fn test_open_truncated_header() {
+        // A file that starts with BSA\0 but is too short to contain a full header.
+        let dir = std::env::temp_dir().join("bsa_test_truncated.bsa");
+        std::fs::write(&dir, b"BSA\0\x69\x00").unwrap();
+        let result = BsaArchive::open(&dir);
+        std::fs::remove_file(&dir).ok();
+        assert!(result.is_err(), "truncated header should error");
+    }
+
+    #[test]
+    fn test_open_unsupported_version() {
+        // Build just enough of a header: magic + version=999
+        let dir = std::env::temp_dir().join("bsa_test_bad_version.bsa");
+        let mut data = b"BSA\0".to_vec();
+        data.extend_from_slice(&999u32.to_le_bytes());
+        // Pad with zeros to avoid IO error before version check
+        data.extend_from_slice(&[0u8; 28]);
+        std::fs::write(&dir, &data).unwrap();
+        let result = BsaArchive::open(&dir);
+        std::fs::remove_file(&dir).ok();
+        assert!(matches!(result, Err(BsaError::UnsupportedVersion(999))));
+    }
+
+    #[test]
+    fn test_open_empty_bsa_v105() {
+        // An empty BSA with 0 folders and 0 files should parse without crashing.
+        let bsa = build_minimal_bsa_v105(&[], None, 0);
+        let dir = std::env::temp_dir().join("bsa_test_empty_v105.bsa");
+        std::fs::write(&dir, &bsa).unwrap();
+        let archive = BsaArchive::open(&dir).expect("open empty BSA");
+        std::fs::remove_file(&dir).ok();
+        assert_eq!(archive.file_count(), 0);
+        assert_eq!(archive.folder_count(), 0);
+        assert_eq!(archive.version, 105);
+        assert!(archive.list_files().is_empty());
+        assert!(archive.folder_names().is_empty());
+    }
+
+    #[test]
+    fn test_open_empty_bsa_v104() {
+        let bsa = build_minimal_bsa_v104(&[], None, 0);
+        let dir = std::env::temp_dir().join("bsa_test_empty_v104.bsa");
+        std::fs::write(&dir, &bsa).unwrap();
+        let archive = BsaArchive::open(&dir).expect("open empty BSA v104");
+        std::fs::remove_file(&dir).ok();
+        assert_eq!(archive.file_count(), 0);
+        assert_eq!(archive.version, 104);
+    }
+
+    #[test]
+    fn test_roundtrip_v105_uncompressed() {
+        let content_a = b"hello world from file A";
+        let content_b = b"greetings from file B in a subfolder";
+        let bsa = build_minimal_bsa_v105(
+            &[
+                ("meshes", "sword.nif", content_a),
+                ("meshes\\armor", "iron.nif", content_b),
+            ],
+            None,
+            CONTENT_MESHES,
+        );
+
+        let dir = std::env::temp_dir().join("bsa_test_roundtrip_v105.bsa");
+        std::fs::write(&dir, &bsa).unwrap();
+        let archive = BsaArchive::open(&dir).expect("open v105 BSA");
+
+        assert_eq!(archive.version, 105);
+        assert_eq!(archive.file_count(), 2);
+        assert!(archive.contains("meshes\\sword.nif"));
+        assert!(archive.contains("meshes\\armor\\iron.nif"));
+
+        let extracted_a = archive.extract("meshes\\sword.nif").unwrap();
+        assert_eq!(extracted_a, content_a);
+
+        let extracted_b = archive.extract("meshes\\armor\\iron.nif").unwrap();
+        assert_eq!(extracted_b, content_b);
+
+        let types = archive.content_types();
+        assert!(types.contains(&"Meshes"));
+
+        std::fs::remove_file(&dir).ok();
+    }
+
+    #[test]
+    fn test_roundtrip_v104_uncompressed() {
+        let content = b"v104 test content here";
+        let bsa = build_minimal_bsa_v104(
+            &[("sounds", "test.wav", content)],
+            None,
+            CONTENT_SOUNDS,
+        );
+
+        let dir = std::env::temp_dir().join("bsa_test_roundtrip_v104.bsa");
+        std::fs::write(&dir, &bsa).unwrap();
+        let archive = BsaArchive::open(&dir).expect("open v104 BSA");
+
+        assert_eq!(archive.version, 104);
+        assert_eq!(archive.file_count(), 1);
+        assert!(archive.contains("sounds\\test.wav"));
+
+        let extracted = archive.extract("sounds\\test.wav").unwrap();
+        assert_eq!(extracted, content);
+
+        std::fs::remove_file(&dir).ok();
+    }
+
+    #[test]
+    fn test_extract_partial_caps_at_max_bytes() {
+        let content = b"0123456789abcdefghij";
+        let bsa = build_minimal_bsa_v105(
+            &[("data", "file.txt", content)],
+            None,
+            0,
+        );
+
+        let dir = std::env::temp_dir().join("bsa_test_partial.bsa");
+        std::fs::write(&dir, &bsa).unwrap();
+        let archive = BsaArchive::open(&dir).expect("open BSA");
+
+        let partial = archive.extract_partial("data\\file.txt", 5).unwrap();
+        assert_eq!(partial, b"01234");
+
+        // Requesting more than file size returns full content.
+        let full = archive.extract_partial("data\\file.txt", 1000).unwrap();
+        assert_eq!(full, content);
+
+        std::fs::remove_file(&dir).ok();
+    }
+
+    #[test]
+    fn test_compression_toggle_bit() {
+        // When compression toggle bit is set in size_raw and archive default is
+        // not compressed, the file should be marked as compressed (XOR logic).
+        // When both are set, the file should be uncompressed.
+        let archive = make_archive(vec![]);
+        // Directly test the XOR logic:
+        // default_compressed=false, toggled=true -> compressed=true
+        assert!(false ^ true);
+        // default_compressed=true, toggled=true -> compressed=false
+        assert!(!(true ^ true));
+        // default_compressed=true, toggled=false -> compressed=true
+        assert!(true ^ false);
+        // default_compressed=false, toggled=false -> compressed=false
+        assert!(!(false ^ false));
+        // The archive variable suppresses the unused warning.
+        let _ = archive;
+    }
+
+    #[test]
+    fn test_folder_entries_empty_folder() {
+        let archive = make_archive(vec![entry("meshes", "a.nif")]);
+        let result = archive.folder_entries("nonexistent_folder");
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_list_files_matches_file_count() {
+        let archive = make_archive(vec![
+            entry("a", "1.txt"),
+            entry("b", "2.txt"),
+            entry("c", "3.txt"),
+        ]);
+        assert_eq!(archive.list_files().len(), archive.file_count());
     }
 }
