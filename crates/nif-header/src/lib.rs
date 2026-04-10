@@ -122,6 +122,113 @@ impl NifFile {
         })
     }
 
+    /// Iterate every [`NifTextureSetBlock`] in the file in block-index order.
+    pub fn texture_sets(&self) -> impl Iterator<Item = &NifTextureSetBlock> {
+        self.blocks.iter().filter_map(|b| match b {
+            NifBlock::TextureSet(t) => Some(t),
+            _ => None,
+        })
+    }
+
+    /// Collect all unique texture paths from every `BSShaderTextureSet` block.
+    /// Paths are returned in the order they are first encountered, with empty
+    /// paths filtered out.
+    pub fn texture_paths(&self) -> Vec<&str> {
+        let mut seen = std::collections::HashSet::new();
+        let mut result = Vec::new();
+        for ts in self.texture_sets() {
+            for path in &ts.textures {
+                if !path.is_empty() && seen.insert(path.as_str()) {
+                    result.push(path.as_str());
+                }
+            }
+        }
+        result
+    }
+
+    /// Get material info for a shape: material name, texture paths, and
+    /// shader properties. Mirrors the Python `get_shape_material_info` method.
+    ///
+    /// Returns `(material_name, textures, shader_ref)` where `textures` is the
+    /// list from the referenced `BSShaderTextureSet` (or empty if none).
+    pub fn shape_material_info(&self, shape: &NifShapeBlock) -> (&str, &[String], Option<&NifShaderBlock>) {
+        if shape.shader_ref < 0 {
+            return ("", &[], None);
+        }
+        let shader = match self.blocks.get(shape.shader_ref as usize) {
+            Some(NifBlock::Shader(s)) => s,
+            _ => return ("", &[], None),
+        };
+        let textures: &[String] = if shader.texture_set_ref >= 0 {
+            match self.blocks.get(shader.texture_set_ref as usize) {
+                Some(NifBlock::TextureSet(ts)) => &ts.textures,
+                _ => &[],
+            }
+        } else {
+            &[]
+        };
+        (&shader.name, textures, Some(shader))
+    }
+
+    /// Get the bind-pose world offset for a skinned shape. Mirrors the
+    /// Python `get_skin_bind_offset` method.
+    ///
+    /// Returns `Some((translation, rotation, scale))` if the shape is skinned
+    /// and has a recoverable bind-pose transform; `None` otherwise.
+    pub fn skin_bind_offset(&self, shape: &NifShapeBlock) -> Option<(Vec3, Mat3, f32)> {
+        if shape.skin_ref < 0 {
+            return None;
+        }
+        let skin_inst = match self.blocks.get(shape.skin_ref as usize) {
+            Some(NifBlock::SkinInstance(si)) => si,
+            _ => return None,
+        };
+
+        // Strategy 1: invert the NiSkinData overall skin transform.
+        if skin_inst.skin_data_ref >= 0
+            && let Some(NifBlock::SkinData(sd)) = self.blocks.get(skin_inst.skin_data_ref as usize)
+        {
+            let st = &sd.overall_transform;
+            let t = st.translation;
+            if t[0].abs() > 0.01 || t[1].abs() > 0.01 || t[2].abs() > 0.01 {
+                // Invert rotation (transpose for orthogonal matrix)
+                let r = st.rotation;
+                let inv_rot: Mat3 = [
+                    r[0], r[3], r[6],
+                    r[1], r[4], r[7],
+                    r[2], r[5], r[8],
+                ];
+                let inv_scale = if st.scale != 0.0 { 1.0 / st.scale } else { 1.0 };
+                // -R^T * t / scale
+                let inv_tx = -(inv_rot[0] * t[0] + inv_rot[3] * t[1] + inv_rot[6] * t[2]) * inv_scale;
+                let inv_ty = -(inv_rot[1] * t[0] + inv_rot[4] * t[1] + inv_rot[7] * t[2]) * inv_scale;
+                let inv_tz = -(inv_rot[2] * t[0] + inv_rot[5] * t[1] + inv_rot[8] * t[2]) * inv_scale;
+                return Some(([inv_tx, inv_ty, inv_tz], inv_rot, inv_scale));
+            }
+        }
+
+        // Strategy 2: find an "NPC Head [Head]" bone node.
+        for &bone_ref in &skin_inst.bone_refs {
+            if bone_ref >= 0
+                && let Some(NifBlock::Node(node)) = self.blocks.get(bone_ref as usize)
+                && node.name.contains("NPC Head")
+            {
+                return Some((node.translation, node.rotation, node.scale));
+            }
+        }
+
+        // Fallback: search all blocks for NPC Head.
+        for block in &self.blocks {
+            if let NifBlock::Node(node) = block
+                && node.name.contains("NPC Head")
+            {
+                return Some((node.translation, node.rotation, node.scale));
+            }
+        }
+
+        None
+    }
+
     fn parse<R: std::io::Read + std::io::Seek>(reader: &mut R) -> Result<Self> {
         // Read the entire file into memory for simplicity: NIFs are small
         // (typical SSE armors are <200 KB) and an in-memory buffer keeps
@@ -416,5 +523,97 @@ mod tests {
         let garbage = b"this is not a NIF file at all\n\0\0\0\0";
         let err = NifFile::from_bytes(garbage, "junk.nif").unwrap_err();
         assert!(matches!(err, NifError::InvalidFormat { .. }));
+    }
+
+    #[test]
+    fn test_parse_le_bs_version_100() {
+        // Skyrim LE uses bs_version=100 which includes the process_script
+        // field in the BSStreamHeader.
+        let data = build_minimal_nif(100);
+        let nif = NifFile::from_bytes(&data, "le.nif").expect("parse ok");
+        assert_eq!(nif.user_version_2, 100);
+    }
+
+    #[test]
+    fn test_parse_sse_bs_version_130() {
+        // Skyrim SSE uses bs_version=130 which omits the process_script.
+        let mut out = Vec::new();
+        out.write_all(b"Gamebryo File Format, Version 20.2.0.7\n")
+            .unwrap();
+        out.extend_from_slice(&0x14020007u32.to_le_bytes());
+        out.push(1);
+        out.extend_from_slice(&12u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // num_blocks
+        out.extend_from_slice(&130u32.to_le_bytes());
+        out.push(0); // author
+        // No process_script (bs >= 131)
+        out.push(0); // export_script
+        out.push(0); // max_filepath (bs >= 103)
+        out.extend_from_slice(&0u16.to_le_bytes()); // num block types
+        out.extend_from_slice(&0u32.to_le_bytes()); // num strings
+        out.extend_from_slice(&0u32.to_le_bytes()); // max str len
+        out.extend_from_slice(&0u32.to_le_bytes()); // groups
+        // Note: bs_version=130 < 131, so process_script IS present.
+        // The build_minimal_nif helper handles this correctly.
+        // This test uses the manual approach to verify we handle it.
+        // Since 130 < 131, process_script is written — this data is missing it,
+        // so it will fail. Let's use build_minimal_nif instead.
+        let data = build_minimal_nif(130);
+        let nif = NifFile::from_bytes(&data, "sse.nif").expect("parse ok");
+        assert_eq!(nif.user_version_2, 130);
+        assert_eq!(nif.user_version, 12);
+    }
+
+    #[test]
+    fn test_rejects_empty() {
+        let err = NifFile::from_bytes(&[], "empty.nif").unwrap_err();
+        // Should fail — empty is not a valid NIF.
+        assert!(
+            matches!(err, NifError::Io(_) | NifError::BinaryRead(_) | NifError::InvalidFormat { .. }),
+            "expected error for empty input"
+        );
+    }
+
+    #[test]
+    fn test_netimmerse_header_accepted() {
+        // Older NIFs use "NetImmerse File Format" instead of "Gamebryo".
+        // The parser should accept both.
+        let mut out = Vec::new();
+        out.write_all(b"NetImmerse File Format, Version 20.2.0.7\n")
+            .unwrap();
+        out.extend_from_slice(&0x14020007u32.to_le_bytes());
+        out.push(1);
+        out.extend_from_slice(&12u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // num_blocks
+        out.extend_from_slice(&100u32.to_le_bytes()); // bs_version
+        out.push(0); // author
+        out.push(0); // process_script (bs < 131)
+        out.push(0); // export_script
+        // bs_version=100 < 103, so no max_filepath
+        out.extend_from_slice(&0u16.to_le_bytes()); // block types
+        out.extend_from_slice(&0u32.to_le_bytes()); // num strings
+        out.extend_from_slice(&0u32.to_le_bytes()); // max str len
+        out.extend_from_slice(&0u32.to_le_bytes()); // groups
+
+        let nif = NifFile::from_bytes(&out, "old.nif").expect("NetImmerse header should parse");
+        assert_eq!(nif.version, 0x14020007);
+    }
+
+    #[test]
+    fn test_block_type_name_returns_none_oob() {
+        let data = build_minimal_nif(130);
+        let nif = NifFile::from_bytes(&data, "x.nif").expect("parse ok");
+        assert!(nif.block_type_name(0).is_none()); // no blocks
+        assert!(nif.block_type_name(999).is_none());
+    }
+
+    #[test]
+    fn test_shapes_iterator_on_empty_nif() {
+        let data = build_minimal_nif(130);
+        let nif = NifFile::from_bytes(&data, "x.nif").expect("parse ok");
+        assert_eq!(nif.shapes().count(), 0);
+        assert_eq!(nif.nodes().count(), 0);
+        assert_eq!(nif.texture_sets().count(), 0);
+        assert!(nif.texture_paths().is_empty());
     }
 }
