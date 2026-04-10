@@ -1,0 +1,8 @@
+[package]
+name = "binary-io"
+version = "0.1.0"
+edition = "2024"
+description = "Shared little-endian binary read/write helpers for the Skyrim file-format crates."
+
+[dependencies]
+thiserror = { workspace = true }
