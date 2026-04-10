@@ -4,4 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow = "1"
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+flate2 = { workspace = true }
+lz4_flex = { workspace = true }
