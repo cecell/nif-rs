@@ -1,0 +1,1013 @@
+//! Low-level NIF header + block parsing routines.
+//!
+//! The parser is split into two phases:
+//!
+//! 1. [`parse_header`] reads the newline-terminated export string, version
+//!    triple, BSStreamHeader metadata, block-type table, per-block type
+//!    indices, per-block size table, string table, and group table. It
+//!    returns a fully populated [`Header`] plus the byte offset of the
+//!    first block body.
+//! 2. [`parse_block`] decodes a single block's body given its block-type
+//!    string, raw bytes, the parsed string table and `bs_version`. Unknown
+//!    block types are wrapped in [`NifBlock::Other`] so that indices stay
+//!    aligned.
+
+use std::io::{Cursor, Read, Seek, SeekFrom};
+
+use binary_io::{BinaryReadExt, BinaryReadSeekExt};
+
+use crate::blocks::{
+    Mat3, NifBlock, NifNodeBlock, NifShaderBlock, NifShapeBlock, NifSkinDataBlock,
+    NifSkinInstanceBlock, NifSkinPartitionBlock, NifTextureSetBlock, Rgba, SkinTransform, Vec3,
+};
+use crate::error::{NifError, Result};
+
+/// Parsed NIF header (everything before the first block body).
+pub(crate) struct Header {
+    pub version: u32,
+    pub user_version: u32,
+    pub user_version_2: u32,
+    pub block_types: Vec<String>,
+    pub block_type_indices: Vec<u16>,
+    pub block_sizes: Vec<u32>,
+    pub strings: Vec<String>,
+    pub data_start: u64,
+}
+
+/// Read the export header up to (and consuming) the first `\n` byte.
+fn read_export_header<R: Read>(r: &mut R) -> Result<String> {
+    let mut bytes = Vec::with_capacity(64);
+    loop {
+        let b = r.read_u8()?;
+        if b == b'\n' {
+            break;
+        }
+        bytes.push(b);
+        if bytes.len() > 256 {
+            return Err(NifError::InvalidFormat {
+                reason: "export string exceeds 256 bytes".into(),
+            });
+        }
+    }
+    String::from_utf8(bytes).map_err(|e| NifError::InvalidFormat {
+        reason: format!("export string not UTF-8: {e}"),
+    })
+}
+
+/// Read a BSStreamHeader "ShortString" — one byte of length, then that many bytes.
+fn read_short_string<R: Read>(r: &mut R) -> Result<Vec<u8>> {
+    let len = r.read_u8()? as usize;
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf).map_err(NifError::Io)?;
+    Ok(buf)
+}
+
+/// Parse everything from the start of the stream up to the first block body.
+pub(crate) fn parse_header<R: Read + Seek>(r: &mut R) -> Result<Header> {
+    let export = read_export_header(r)?;
+    if !export.starts_with("Gamebryo") && !export.starts_with("NetImmerse") {
+        return Err(NifError::InvalidFormat {
+            reason: format!("expected Gamebryo/NetImmerse header, got {export:?}"),
+        });
+    }
+
+    let version = r.read_u32_le()?;
+    let _endian = r.read_u8()?;
+    let user_version = r.read_u32_le()?;
+    let num_blocks = r.read_u32_le()? as usize;
+    let user_version_2 = r.read_u32_le()?;
+
+    // Skyrim LE=100, SSE=130. Accept any NIF whose header self-reports a
+    // 20.x version — if the format were unreadable, block parsing would
+    // fall through to Other and callers would still get something sane.
+    // A stricter check is only applied for obvious garbage.
+    if version == 0 {
+        return Err(NifError::UnsupportedVersion {
+            version,
+            user_version,
+            user_version_2,
+        });
+    }
+
+    // BSStreamHeader
+    let _author = read_short_string(r)?;
+    if user_version_2 < 131 {
+        let _process_script = read_short_string(r)?;
+    }
+    let _export_script = read_short_string(r)?;
+    if user_version_2 >= 103 {
+        let _max_filepath = read_short_string(r)?;
+    }
+
+    // Block-type table
+    let num_block_types = r.read_u16_le()? as usize;
+    let mut block_types = Vec::with_capacity(num_block_types);
+    for _ in 0..num_block_types {
+        let tl = r.read_u32_le()? as usize;
+        let bytes = r.read_bytes(tl)?;
+        block_types.push(String::from_utf8_lossy(&bytes).into_owned());
+    }
+
+    // Per-block type indices
+    let mut block_type_indices = Vec::with_capacity(num_blocks);
+    for _ in 0..num_blocks {
+        block_type_indices.push(r.read_u16_le()?);
+    }
+
+    // Per-block sizes
+    let mut block_sizes = Vec::with_capacity(num_blocks);
+    for _ in 0..num_blocks {
+        block_sizes.push(r.read_u32_le()?);
+    }
+
+    // String table
+    let num_strings = r.read_u32_le()? as usize;
+    let _max_str_len = r.read_u32_le()?;
+    let mut strings = Vec::with_capacity(num_strings);
+    for _ in 0..num_strings {
+        let sl = r.read_u32_le()? as usize;
+        let bytes = r.read_bytes(sl)?;
+        strings.push(String::from_utf8_lossy(&bytes).into_owned());
+    }
+
+    // Groups
+    let num_groups = r.read_u32_le()?;
+    if num_groups > 0 {
+        r.skip_bytes(num_groups as u64 * 4)?;
+    }
+
+    let data_start = r.stream_position()?;
+
+    Ok(Header {
+        version,
+        user_version,
+        user_version_2,
+        block_types,
+        block_type_indices,
+        block_sizes,
+        strings,
+        data_start,
+    })
+}
+
+/// Mutable byte-slice reader mirroring the Python `struct.unpack_from` +
+/// explicit `pos` pattern used throughout `src_nif_handler/nif_parser.py`.
+///
+/// Operating on an in-memory slice keeps each block's decode entirely local
+/// — ending a block early (because of an unknown variant) cannot desync the
+/// outer file cursor.
+struct Br<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Br<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn need(&self, n: usize) -> Result<()> {
+        if self.remaining() < n {
+            Err(NifError::InvalidFormat {
+                reason: format!(
+                    "block body truncated: wanted {n} bytes at pos {pos}, have {rem}",
+                    pos = self.pos,
+                    rem = self.remaining()
+                ),
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn advance(&mut self, n: usize) -> Result<()> {
+        self.need(n)?;
+        self.pos += n;
+        Ok(())
+    }
+
+    fn read_u8(&mut self) -> Result<u8> {
+        self.need(1)?;
+        let v = self.data[self.pos];
+        self.pos += 1;
+        Ok(v)
+    }
+
+    fn read_u16_le(&mut self) -> Result<u16> {
+        self.need(2)?;
+        let v = u16::from_le_bytes([self.data[self.pos], self.data[self.pos + 1]]);
+        self.pos += 2;
+        Ok(v)
+    }
+
+    fn read_u32_le(&mut self) -> Result<u32> {
+        self.need(4)?;
+        let bytes: [u8; 4] = self.data[self.pos..self.pos + 4].try_into().unwrap();
+        self.pos += 4;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn read_i32_le(&mut self) -> Result<i32> {
+        Ok(self.read_u32_le()? as i32)
+    }
+
+    fn read_u64_le(&mut self) -> Result<u64> {
+        self.need(8)?;
+        let bytes: [u8; 8] = self.data[self.pos..self.pos + 8].try_into().unwrap();
+        self.pos += 8;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn read_f32_le(&mut self) -> Result<f32> {
+        self.need(4)?;
+        let bytes: [u8; 4] = self.data[self.pos..self.pos + 4].try_into().unwrap();
+        self.pos += 4;
+        Ok(f32::from_le_bytes(bytes))
+    }
+
+    /// Decode one IEEE-754 binary16 half-float to `f32`.
+    fn read_f16_le(&mut self) -> Result<f32> {
+        let raw = self.read_u16_le()?;
+        Ok(half_to_f32(raw))
+    }
+
+    fn read_vec3(&mut self) -> Result<Vec3> {
+        Ok([self.read_f32_le()?, self.read_f32_le()?, self.read_f32_le()?])
+    }
+
+    fn read_mat3(&mut self) -> Result<Mat3> {
+        let mut m = [0f32; 9];
+        for slot in &mut m {
+            *slot = self.read_f32_le()?;
+        }
+        Ok(m)
+    }
+}
+
+/// Convert IEEE-754 binary16 to `f32`.
+fn half_to_f32(h: u16) -> f32 {
+    let sign = (h >> 15) & 1;
+    let exp = ((h >> 10) & 0x1F) as i32;
+    let frac = (h & 0x3FF) as u32;
+    let value = match exp {
+        0 => {
+            if frac == 0 {
+                0.0
+            } else {
+                // subnormal
+                (frac as f32 / 1024.0) * 2f32.powi(-14)
+            }
+        }
+        31 => {
+            if frac == 0 {
+                f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
+        _ => (1.0 + frac as f32 / 1024.0) * 2f32.powi(exp - 15),
+    };
+    if sign == 1 { -value } else { value }
+}
+
+fn resolve_string(strings: &[String], idx: i32) -> String {
+    if idx < 0 {
+        return String::new();
+    }
+    let u = idx as usize;
+    if u < strings.len() {
+        strings[u].clone()
+    } else {
+        String::new()
+    }
+}
+
+/// Read the `NiObjectNET` prefix: name index, extra-data refs, controller
+/// ref. Returns the resolved name string.
+fn parse_niobject_net(r: &mut Br<'_>, strings: &[String]) -> Result<String> {
+    let name_idx = r.read_i32_le()?;
+    let num_extra = r.read_u32_le()? as usize;
+    r.advance(num_extra * 4)?; // extra-data refs
+    r.advance(4)?; // controller ref
+    Ok(resolve_string(strings, name_idx))
+}
+
+/// Read the `NiAVObject` prefix: flags + transform + collision ref.
+fn parse_niavobject(r: &mut Br<'_>) -> Result<(Vec3, Mat3, f32)> {
+    r.advance(4)?; // flags (uint32 for bs_version > 26)
+    let translation = r.read_vec3()?;
+    let rotation = r.read_mat3()?;
+    let scale = r.read_f32_le()?;
+    r.advance(4)?; // collision object ref
+    Ok((translation, rotation, scale))
+}
+
+/// Dispatch a single block body to the right sub-parser based on its
+/// block-type string. Unknown block types return [`NifBlock::Other`] with
+/// the raw bytes preserved so indices stay valid.
+pub(crate) fn parse_block(
+    type_name: &str,
+    raw: &[u8],
+    strings: &[String],
+    bs_version: u32,
+) -> Result<NifBlock> {
+    if is_node_type(type_name) {
+        return parse_node(type_name, raw, strings).map(NifBlock::Node);
+    }
+    if is_shape_type(type_name) {
+        return parse_shape(type_name, raw, strings, bs_version).map(NifBlock::Shape);
+    }
+    if is_shader_type(type_name) {
+        // Only BSLightingShaderProperty decodes fully; everything else
+        // falls through to Other.
+        if type_name == "BSLightingShaderProperty" {
+            return parse_shader(type_name, raw, strings).map(NifBlock::Shader);
+        }
+    }
+    if type_name == "BSShaderTextureSet" {
+        return parse_texture_set(raw).map(NifBlock::TextureSet);
+    }
+    if is_skin_instance_type(type_name) {
+        return parse_skin_instance(type_name, raw).map(NifBlock::SkinInstance);
+    }
+    if type_name == "NiSkinData" {
+        return parse_skin_data(raw).map(NifBlock::SkinData);
+    }
+    if type_name == "NiSkinPartition" {
+        // Oldrim (bs_version < 100) uses a different partition layout the
+        // Python reference refused to decode — mirror that by storing the
+        // raw bytes.
+        if bs_version >= 100 {
+            return parse_skin_partition(raw).map(NifBlock::SkinPartition);
+        }
+    }
+    Ok(NifBlock::Other {
+        block_type: type_name.to_string(),
+        raw: raw.to_vec(),
+    })
+}
+
+fn is_node_type(t: &str) -> bool {
+    matches!(
+        t,
+        "NiNode"
+            | "BSFadeNode"
+            | "BSLeafAnimNode"
+            | "BSTreeNode"
+            | "BSMultiBoundNode"
+            | "BSOrderedNode"
+            | "BSValueNode"
+            | "BSBlastNode"
+            | "BSDamageStage"
+            | "BSDebrisNode"
+            | "BSMasterParticleSystem"
+    )
+}
+
+fn is_shape_type(t: &str) -> bool {
+    matches!(
+        t,
+        "BSTriShape" | "BSDynamicTriShape" | "BSMeshLODTriShape" | "BSSubIndexTriShape"
+    )
+}
+
+fn is_shader_type(t: &str) -> bool {
+    matches!(t, "BSLightingShaderProperty" | "BSEffectShaderProperty")
+}
+
+fn is_skin_instance_type(t: &str) -> bool {
+    matches!(t, "NiSkinInstance" | "BSDismemberSkinInstance")
+}
+
+fn parse_node(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifNodeBlock> {
+    let mut r = Br::new(raw);
+    let name = parse_niobject_net(&mut r, strings)?;
+    let (translation, rotation, scale) = parse_niavobject(&mut r)?;
+    let num_children = r.read_u32_le()? as usize;
+    let mut children = Vec::with_capacity(num_children);
+    for _ in 0..num_children {
+        children.push(r.read_i32_le()?);
+    }
+    // num_effects + effects are intentionally skipped (Python reference).
+    Ok(NifNodeBlock {
+        block_type: type_name.to_string(),
+        name,
+        translation,
+        rotation,
+        scale,
+        children,
+    })
+}
+
+fn parse_shape(
+    type_name: &str,
+    raw: &[u8],
+    strings: &[String],
+    bs_version: u32,
+) -> Result<NifShapeBlock> {
+    let mut r = Br::new(raw);
+    let name = parse_niobject_net(&mut r, strings)?;
+    let (translation, rotation, scale) = parse_niavobject(&mut r)?;
+
+    // Bounding sphere (center + radius) = 16 bytes
+    r.advance(16)?;
+
+    let skin_ref = r.read_i32_le()?;
+    let shader_ref = r.read_i32_le()?;
+    let alpha_ref = r.read_i32_le()?;
+
+    let vertex_desc = r.read_u64_le()?;
+    let vf = ((vertex_desc >> 44) & 0xFFF) as u32;
+
+    let has_vertex = vf & 0x001 != 0;
+    let has_uv = vf & 0x002 != 0;
+    let has_normal = vf & 0x008 != 0;
+    let has_tangent = vf & 0x010 != 0;
+    let has_color = vf & 0x020 != 0;
+    let has_skinning = vf & 0x040 != 0;
+
+    // SSE (bs_version >= 130) uses u32 for num_tris; LE uses u16.
+    let num_tris = if bs_version >= 130 {
+        r.read_u32_le()? as usize
+    } else {
+        r.read_u16_le()? as usize
+    };
+    let num_verts = r.read_u16_le()? as usize;
+    let data_size = r.read_u32_le()?;
+
+    let mut verts: Vec<Vec3> = Vec::new();
+    let mut normals: Vec<Vec3> = Vec::new();
+    let mut vertex_colors: Vec<Rgba> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut tangents: Vec<Vec3> = Vec::new();
+    let mut bitangents_x: Vec<f32> = Vec::new();
+    let mut bitangents_y: Vec<f32> = Vec::new();
+    let mut bitangents_z: Vec<f32> = Vec::new();
+    let mut bone_weights_list: Vec<[f32; 4]> = Vec::new();
+    let mut bone_indices_list: Vec<[u8; 4]> = Vec::new();
+    let mut tris: Vec<[u16; 3]> = Vec::new();
+
+    if data_size > 0 && has_vertex {
+        for _ in 0..num_verts {
+            // Position x, y, z
+            let vx = r.read_f32_le()?;
+            let vy = r.read_f32_le()?;
+            let vz = r.read_f32_le()?;
+            verts.push([vx, vy, vz]);
+
+            // Bitangent X lives in the 4-byte position padding slot when
+            // tangents are present; otherwise we just discard the padding.
+            if has_tangent {
+                let bx = r.read_f32_le()?;
+                bitangents_x.push(bx);
+            } else {
+                r.advance(4)?;
+            }
+
+            if has_uv {
+                let u = r.read_f16_le()?;
+                let v = r.read_f16_le()?;
+                uvs.push([u, v]);
+            }
+
+            if has_normal {
+                let nx = r.read_u8()? as i8;
+                let ny = r.read_u8()? as i8;
+                let nz = r.read_u8()? as i8;
+                normals.push([nx as f32 / 127.0, ny as f32 / 127.0, nz as f32 / 127.0]);
+                // Bitangent Y (unsigned byte after normal)
+                let by_byte = r.read_u8()?;
+                if has_tangent {
+                    bitangents_y.push(by_byte as f32 / 255.0 * 2.0 - 1.0);
+                }
+            }
+
+            if has_tangent {
+                // Python reads tx,ty,tz as signed bytes and peeks the
+                // fourth byte (Bitangent Z) at pos+3 before advancing pos
+                // by 4. Mirror that exactly.
+                let tx = r.read_u8()? as i8;
+                let ty = r.read_u8()? as i8;
+                let tz = r.read_u8()? as i8;
+                let bz_byte = r.read_u8()?;
+                tangents.push([tx as f32 / 127.0, ty as f32 / 127.0, tz as f32 / 127.0]);
+                bitangents_z.push(bz_byte as f32 / 255.0 * 2.0 - 1.0);
+            }
+
+            if has_color {
+                let cr = r.read_u8()?;
+                let cg = r.read_u8()?;
+                let cb = r.read_u8()?;
+                let ca = r.read_u8()?;
+                vertex_colors.push([
+                    cr as f32 / 255.0,
+                    cg as f32 / 255.0,
+                    cb as f32 / 255.0,
+                    ca as f32 / 255.0,
+                ]);
+            }
+
+            if has_skinning {
+                let w0 = r.read_f16_le()?;
+                let w1 = r.read_f16_le()?;
+                let w2 = r.read_f16_le()?;
+                let w3 = r.read_f16_le()?;
+                let i0 = r.read_u8()?;
+                let i1 = r.read_u8()?;
+                let i2 = r.read_u8()?;
+                let i3 = r.read_u8()?;
+                bone_weights_list.push([w0, w1, w2, w3]);
+                bone_indices_list.push([i0, i1, i2, i3]);
+            }
+        }
+
+        for _ in 0..num_tris {
+            let v0 = r.read_u16_le()?;
+            let v1 = r.read_u16_le()?;
+            let v2 = r.read_u16_le()?;
+            tris.push([v0, v1, v2]);
+        }
+    } else if type_name == "BSDynamicTriShape" && num_verts > 0 {
+        // BSDynamicTriShape keeps positions in a dynamic vertex block that
+        // follows the static header. Each position is a Vector4 (x, y, z,
+        // w) so the stride is 16 bytes even though we only keep x/y/z.
+        let _dyn_data_size = r.read_u32_le()?;
+        let vert_data_size = r.read_u32_le()?;
+        if vert_data_size > 0 {
+            for _ in 0..num_verts {
+                let vx = r.read_f32_le()?;
+                let vy = r.read_f32_le()?;
+                let vz = r.read_f32_le()?;
+                r.advance(4)?; // w padding
+                verts.push([vx, vy, vz]);
+            }
+        }
+        // triangles are expected to live in the NiSkinPartition
+    }
+
+    let mut final_bitangents: Option<Vec<Vec3>> = None;
+    if !bitangents_x.is_empty()
+        && bitangents_x.len() == bitangents_y.len()
+        && bitangents_x.len() == bitangents_z.len()
+    {
+        final_bitangents = Some(
+            bitangents_x
+                .iter()
+                .zip(bitangents_y.iter())
+                .zip(bitangents_z.iter())
+                .map(|((bx, by), bz)| [*bx, *by, *bz])
+                .collect(),
+        );
+    }
+
+    Ok(NifShapeBlock {
+        block_type: type_name.to_string(),
+        name,
+        translation,
+        rotation,
+        scale,
+        verts,
+        normals: if normals.is_empty() { None } else { Some(normals) },
+        tris,
+        vertex_colors: if vertex_colors.is_empty() {
+            None
+        } else {
+            Some(vertex_colors)
+        },
+        uvs: if uvs.is_empty() { None } else { Some(uvs) },
+        tangents: if tangents.is_empty() {
+            None
+        } else {
+            Some(tangents)
+        },
+        bitangents: final_bitangents,
+        skin_ref,
+        shader_ref,
+        alpha_ref,
+        bone_weights: if bone_weights_list.is_empty() {
+            None
+        } else {
+            Some(bone_weights_list)
+        },
+        bone_indices: if bone_indices_list.is_empty() {
+            None
+        } else {
+            Some(bone_indices_list)
+        },
+    })
+}
+
+fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifShaderBlock> {
+    let mut r = Br::new(raw);
+    let name_idx = r.read_i32_le()?;
+    let name = resolve_string(strings, name_idx);
+    // extra-data ref + unknown + controller ref (3 × i32 = 12 bytes)
+    r.advance(12)?;
+
+    // Shader flags 1 & 2
+    let sf1 = r.read_u32_le()?;
+    let sf2 = r.read_u32_le()?;
+    // UV offset (2f), UV scale (2f)
+    let uv_off_u = r.read_f32_le()?;
+    let uv_off_v = r.read_f32_le()?;
+    let uv_sc_u = r.read_f32_le()?;
+    let uv_sc_v = r.read_f32_le()?;
+    // Texture-set ref
+    let texture_set_ref = r.read_i32_le()?;
+
+    // The remaining fields are decoded only when enough bytes are left,
+    // mirroring the defensive layout of the Python reference.
+    let mut shader_type: u32 = 0;
+    let mut emissive_color: Vec3 = [0.0, 0.0, 0.0];
+    let mut emissive_mult: f32 = 1.0;
+    let mut glossiness: f32 = 80.0;
+    let mut specular_strength: f32 = 1.0;
+    let mut specular_color: Vec3 = [1.0, 1.0, 1.0];
+
+    if r.remaining() >= 4 {
+        shader_type = r.read_u32_le()?;
+    }
+    if r.remaining() >= 12 {
+        emissive_color = r.read_vec3()?;
+    }
+    if r.remaining() >= 4 {
+        emissive_mult = r.read_f32_le()?;
+    }
+    if r.remaining() >= 4 {
+        r.advance(4)?; // texture clamp mode
+    }
+    if r.remaining() >= 12 {
+        r.advance(8)?; // alpha + refraction strength
+        glossiness = r.read_f32_le()?;
+    }
+    if r.remaining() >= 12 {
+        specular_color = r.read_vec3()?;
+    }
+    if r.remaining() >= 4 {
+        specular_strength = r.read_f32_le()?;
+    }
+
+    Ok(NifShaderBlock {
+        block_type: type_name.to_string(),
+        name,
+        shader_type,
+        texture_set_ref,
+        shader_flags_1: sf1,
+        shader_flags_2: sf2,
+        uv_offset: [uv_off_u, uv_off_v],
+        uv_scale: [uv_sc_u, uv_sc_v],
+        emissive_color,
+        emissive_mult,
+        glossiness,
+        specular_strength,
+        specular_color,
+    })
+}
+
+fn parse_texture_set(raw: &[u8]) -> Result<NifTextureSetBlock> {
+    let mut r = Br::new(raw);
+    let num_textures = r.read_u32_le()? as usize;
+    let mut textures = Vec::with_capacity(num_textures);
+    for _ in 0..num_textures {
+        let slen = r.read_u32_le()? as usize;
+        r.need(slen)?;
+        let bytes = &r.data[r.pos..r.pos + slen];
+        r.pos += slen;
+        let text = String::from_utf8_lossy(bytes)
+            .trim_end_matches('\0')
+            .to_string();
+        textures.push(text);
+    }
+    Ok(NifTextureSetBlock { textures })
+}
+
+fn parse_skin_instance(type_name: &str, raw: &[u8]) -> Result<NifSkinInstanceBlock> {
+    let mut r = Br::new(raw);
+    let skin_data_ref = r.read_i32_le()?;
+    let skin_partition_ref = r.read_i32_le()?;
+    let skeleton_root_ref = r.read_i32_le()?;
+    let num_bones = r.read_u32_le()? as usize;
+    let mut bone_refs = Vec::with_capacity(num_bones);
+    for _ in 0..num_bones {
+        bone_refs.push(r.read_i32_le()?);
+    }
+    // BSDismemberSkinInstance stores extra partition data after the bone
+    // list — intentionally ignored (same as the Python reference).
+    Ok(NifSkinInstanceBlock {
+        block_type: type_name.to_string(),
+        skin_data_ref,
+        skin_partition_ref,
+        skeleton_root_ref,
+        bone_refs,
+    })
+}
+
+fn read_skin_transform(r: &mut Br<'_>) -> Result<SkinTransform> {
+    let mut rotation = [0f32; 9];
+    // Python reads three rows of 3 floats. Order matches row-major storage.
+    for slot in &mut rotation {
+        *slot = r.read_f32_le()?;
+    }
+    let translation = r.read_vec3()?;
+    let scale = r.read_f32_le()?;
+    Ok(SkinTransform {
+        rotation,
+        translation,
+        scale,
+    })
+}
+
+fn parse_skin_data(raw: &[u8]) -> Result<NifSkinDataBlock> {
+    let mut r = Br::new(raw);
+    let overall = read_skin_transform(&mut r)?;
+    let num_bones = r.read_u32_le()? as usize;
+    let has_vertex_weights = r.read_u8()?;
+
+    let mut bone_transforms = Vec::with_capacity(num_bones);
+    for _ in 0..num_bones {
+        let bt = read_skin_transform(&mut r)?;
+        bone_transforms.push(bt);
+        // Bounding sphere: vec3 + radius = 16 bytes
+        r.advance(16)?;
+        let num_verts = r.read_u16_le()? as usize;
+        if has_vertex_weights != 0 {
+            r.advance(num_verts * 6)?; // index:u16 + weight:f32 per entry
+        }
+    }
+
+    Ok(NifSkinDataBlock {
+        overall_transform: overall,
+        bone_transforms,
+    })
+}
+
+fn parse_skin_partition(raw: &[u8]) -> Result<NifSkinPartitionBlock> {
+    let mut r = Br::new(raw);
+    let num_partitions = r.read_u32_le()? as usize;
+
+    // SSE global vertex data header
+    let gdata_size = r.read_u32_le()? as usize;
+    let gvert_size = r.read_u32_le()? as usize;
+    let gvert_desc = r.read_u64_le()?;
+    let gvf = ((gvert_desc >> 44) & 0xFFF) as u32;
+
+    let has_sp_vert = gvf & 0x001 != 0;
+    let has_sp_uv = gvf & 0x002 != 0;
+    let has_sp_normal = gvf & 0x008 != 0;
+    let has_sp_tangent = gvf & 0x010 != 0;
+    let has_sp_color = gvf & 0x020 != 0;
+    let has_sp_skinning = gvf & 0x040 != 0;
+
+    let mut sp_verts: Option<Vec<Vec3>> = None;
+    let mut sp_normals: Option<Vec<Vec3>> = None;
+    let mut sp_uvs: Option<Vec<[f32; 2]>> = None;
+    let mut sp_tangents: Option<Vec<Vec3>> = None;
+    let mut sp_bone_weights: Option<Vec<[f32; 4]>> = None;
+    let mut sp_bone_indices: Option<Vec<[u8; 4]>> = None;
+    let mut sp_bx: Vec<f32> = Vec::new();
+    let mut sp_by: Vec<f32> = Vec::new();
+    let mut sp_bz: Vec<f32> = Vec::new();
+
+    if gdata_size > 0 && gvert_size > 0 {
+        let num_gverts = gdata_size / gvert_size;
+        if has_sp_vert {
+            sp_verts = Some(Vec::with_capacity(num_gverts));
+        }
+        if has_sp_normal {
+            sp_normals = Some(Vec::with_capacity(num_gverts));
+        }
+        if has_sp_uv {
+            sp_uvs = Some(Vec::with_capacity(num_gverts));
+        }
+        if has_sp_tangent {
+            sp_tangents = Some(Vec::with_capacity(num_gverts));
+        }
+        if has_sp_skinning {
+            sp_bone_weights = Some(Vec::with_capacity(num_gverts));
+            sp_bone_indices = Some(Vec::with_capacity(num_gverts));
+        }
+
+        // Read out of a dedicated sub-reader positioned at the global block
+        // so that the per-partition parse below still works off `r`.
+        let gstart = r.pos;
+        let gend = gstart + gdata_size;
+        if gend > raw.len() {
+            return Err(NifError::InvalidFormat {
+                reason: "skin-partition global vertex data extends past block".into(),
+            });
+        }
+        let mut gr = Br::new(&raw[..gend]);
+        gr.pos = gstart;
+
+        for _ in 0..num_gverts {
+            if has_sp_vert {
+                let vx = gr.read_f32_le()?;
+                let vy = gr.read_f32_le()?;
+                let vz = gr.read_f32_le()?;
+                if let Some(v) = sp_verts.as_mut() {
+                    v.push([vx, vy, vz]);
+                }
+                if has_sp_tangent {
+                    let bx = gr.read_f32_le()?;
+                    sp_bx.push(bx);
+                } else {
+                    gr.advance(4)?;
+                }
+            }
+            if has_sp_uv {
+                let u = gr.read_f16_le()?;
+                let v = gr.read_f16_le()?;
+                if let Some(uv) = sp_uvs.as_mut() {
+                    uv.push([u, v]);
+                }
+            }
+            if has_sp_normal {
+                let nx = gr.read_u8()? as i8;
+                let ny = gr.read_u8()? as i8;
+                let nz = gr.read_u8()? as i8;
+                if let Some(n) = sp_normals.as_mut() {
+                    n.push([nx as f32 / 127.0, ny as f32 / 127.0, nz as f32 / 127.0]);
+                }
+                let by_byte = gr.read_u8()?;
+                if has_sp_tangent {
+                    sp_by.push(by_byte as f32 / 255.0 * 2.0 - 1.0);
+                }
+            }
+            if has_sp_tangent && !has_sp_vert {
+                // Tangent without position — skip four bytes of tangent.
+                gr.advance(4)?;
+            } else if has_sp_tangent {
+                let tx = gr.read_u8()? as i8;
+                let ty = gr.read_u8()? as i8;
+                let tz = gr.read_u8()? as i8;
+                let bz_byte = gr.read_u8()?;
+                if let Some(t) = sp_tangents.as_mut() {
+                    t.push([tx as f32 / 127.0, ty as f32 / 127.0, tz as f32 / 127.0]);
+                }
+                sp_bz.push(bz_byte as f32 / 255.0 * 2.0 - 1.0);
+            }
+            if has_sp_color {
+                gr.advance(4)?;
+            }
+            if has_sp_skinning {
+                let w0 = gr.read_f16_le()?;
+                let w1 = gr.read_f16_le()?;
+                let w2 = gr.read_f16_le()?;
+                let w3 = gr.read_f16_le()?;
+                let i0 = gr.read_u8()?;
+                let i1 = gr.read_u8()?;
+                let i2 = gr.read_u8()?;
+                let i3 = gr.read_u8()?;
+                if let Some(bw) = sp_bone_weights.as_mut() {
+                    bw.push([w0, w1, w2, w3]);
+                }
+                if let Some(bi) = sp_bone_indices.as_mut() {
+                    bi.push([i0, i1, i2, i3]);
+                }
+            }
+        }
+    }
+
+    // Advance past the global vertex data block as a whole — the per-
+    // partition data follows immediately after.
+    r.advance(gdata_size)?;
+
+    let mut all_tris: Vec<[u16; 3]> = Vec::new();
+    for _ in 0..num_partitions {
+        let pnv = r.read_u16_le()? as usize;
+        let pnt = r.read_u16_le()? as usize;
+        let pnb = r.read_u16_le()? as usize;
+        let pns = r.read_u16_le()? as usize;
+        let pnw = r.read_u16_le()? as usize;
+        r.advance(pnb * 2)?; // bones
+
+        let hvm = r.read_u8()?;
+        if hvm != 0 {
+            r.advance(pnv * 2)?; // vertex map
+        }
+        let hvw = r.read_u8()?;
+        if hvw != 0 {
+            r.advance(pnv * pnw * 4)?; // vertex weights
+        }
+
+        // Strip lengths (empty if num_strips == 0)
+        if pns > 0 {
+            for _ in 0..pns {
+                let sl = r.read_u16_le()? as usize;
+                r.advance(sl * 2)?; // strip points
+            }
+        }
+
+        let hf = r.read_u8()?;
+        if hf != 0 && pns == 0 {
+            for _ in 0..pnt {
+                let t0 = r.read_u16_le()?;
+                let t1 = r.read_u16_le()?;
+                let t2 = r.read_u16_le()?;
+                all_tris.push([t0, t1, t2]);
+            }
+        }
+        // If strips were used, triangles were implicit in the strips we
+        // already skipped over — nothing else to read for triangles here.
+
+        let hbi = r.read_u8()?;
+        if hbi != 0 {
+            r.advance(pnv * pnw)?; // bone indices
+        }
+
+        // SSE extras
+        r.advance(1)?; // LOD level
+        r.advance(1)?; // GlobalVB
+        r.advance(8)?; // VertexDesc
+        r.advance(pnt * 6)?; // TrianglesCopy
+    }
+
+    let sp_bitangents = if !sp_bx.is_empty() && sp_bx.len() == sp_by.len() && sp_bx.len() == sp_bz.len()
+    {
+        Some(
+            sp_bx
+                .iter()
+                .zip(sp_by.iter())
+                .zip(sp_bz.iter())
+                .map(|((x, y), z)| [*x, *y, *z])
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    Ok(NifSkinPartitionBlock {
+        triangles: all_tris,
+        verts: sp_verts,
+        normals: sp_normals,
+        uvs: sp_uvs,
+        tangents: sp_tangents,
+        bitangents: sp_bitangents,
+        bone_weights: sp_bone_weights,
+        bone_indices: sp_bone_indices,
+    })
+}
+
+/// Compute smooth per-vertex normals from triangle geometry. Mirrors the
+/// `_compute_normals` fallback in the Python reference.
+pub(crate) fn compute_normals(verts: &[Vec3], tris: &[[u16; 3]]) -> Vec<Vec3> {
+    let mut accum = vec![[0f32; 3]; verts.len()];
+    for tri in tris {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
+            continue;
+        }
+        let v0 = verts[i0];
+        let v1 = verts[i1];
+        let v2 = verts[i2];
+        let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+        let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+        let nx = e1[1] * e2[2] - e1[2] * e2[1];
+        let ny = e1[2] * e2[0] - e1[0] * e2[2];
+        let nz = e1[0] * e2[1] - e1[1] * e2[0];
+        for &vi in &[i0, i1, i2] {
+            accum[vi][0] += nx;
+            accum[vi][1] += ny;
+            accum[vi][2] += nz;
+        }
+    }
+    accum
+        .into_iter()
+        .map(|[nx, ny, nz]| {
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            if len > 0.0001 {
+                [nx / len, ny / len, nz / len]
+            } else {
+                [0.0, 0.0, 1.0]
+            }
+        })
+        .collect()
+}
+
+/// Read the per-block body slices given the header's size table. Advances
+/// the reader to the end of the last block body.
+pub(crate) fn read_block_bodies<R: Read + Seek>(
+    r: &mut R,
+    header: &Header,
+) -> Result<Vec<Vec<u8>>> {
+    r.seek(SeekFrom::Start(header.data_start))?;
+    let mut bodies = Vec::with_capacity(header.block_sizes.len());
+    for &size in &header.block_sizes {
+        let bytes = r.read_bytes(size as usize)?;
+        bodies.push(bytes);
+    }
+    Ok(bodies)
+}
+
+/// Helper used by the `from_bytes` code path so that we don't repeat the
+/// `Cursor` wiring in two places.
+pub(crate) fn read_block_bodies_from_cursor(
+    c: &mut Cursor<&[u8]>,
+    header: &Header,
+) -> Result<Vec<Vec<u8>>> {
+    read_block_bodies(c, header)
+}
