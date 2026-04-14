@@ -8,18 +8,39 @@ use std::path::{Path, PathBuf};
 
 use bsa_reader::{BsaArchive, BsaError};
 
-/// Resolve the path to the test BSA fixture relative to the workspace root.
+/// Resolve the path to the test BSA fixture.
 ///
-/// `CARGO_MANIFEST_DIR` points to `crates/bsa-reader`, so we walk up twice
-/// to reach the workspace root, then descend into `test_assets/bsas/`.
+/// Never trusts compile-time `env!("CARGO_MANIFEST_DIR")` because the
+/// workspace shares `target-dir` across checkouts/worktrees (a cached binary
+/// would bake in a stale path). Walks up from the runtime manifest dir
+/// looking for `test_assets/bsas/Skyrim - Voices_en0.bsa`. Override:
+///   - `SKYRIM_TEST_ASSETS` → absolute path to the `test_assets/` directory
 fn voices_bsa_path() -> PathBuf {
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
-    let workspace_root = Path::new(&manifest)
-        .parent() // crates/
-        .and_then(|p| p.parent()) // skyrim-db-builder/
-        .and_then(|p| p.parent()) // project root
-        .expect("could not resolve workspace root");
-    workspace_root.join("test_assets").join("bsas").join("Skyrim - Voices_en0.bsa")
+    let rel = Path::new("bsas").join("Skyrim - Voices_en0.bsa");
+    if let Ok(p) = std::env::var("SKYRIM_TEST_ASSETS") {
+        let cand = PathBuf::from(p).join(&rel);
+        if cand.exists() {
+            return cand;
+        }
+    }
+    let combined = Path::new("test_assets").join(&rel);
+    let manifest: PathBuf = std::env::var("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let mut d: &Path = &manifest;
+    loop {
+        let cand = d.join(&combined);
+        if cand.exists() {
+            return cand;
+        }
+        match d.parent() {
+            Some(p) => d = p,
+            None => break,
+        }
+    }
+    // Tests gracefully skip when the fixture is missing, so return a
+    // best-effort path instead of panicking here.
+    manifest.join(&combined)
 }
 
 // ========================= Real BSA Tests ========================
