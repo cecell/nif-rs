@@ -1,3 +1,4 @@
+#![allow(clippy::assertions_on_constants)] // truth-table sanity test; TODO exercise the real compression-toggle fn (task #4)
 //! BSA v104/v105 archive reader for Skyrim, Oblivion, Fallout 3/NV, and SSE.
 //!
 //! Reads Bethesda BSA archive headers, file indices, and (on demand)
