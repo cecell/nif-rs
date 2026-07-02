@@ -236,7 +236,11 @@ impl<'a> Br<'a> {
     }
 
     fn read_vec3(&mut self) -> Result<Vec3> {
-        Ok([self.read_f32_le()?, self.read_f32_le()?, self.read_f32_le()?])
+        Ok([
+            self.read_f32_le()?,
+            self.read_f32_le()?,
+            self.read_f32_le()?,
+        ])
     }
 
     fn read_mat3(&mut self) -> Result<Mat3> {
@@ -571,7 +575,11 @@ fn parse_shape(
         rotation,
         scale,
         verts,
-        normals: if normals.is_empty() { None } else { Some(normals) },
+        normals: if normals.is_empty() {
+            None
+        } else {
+            Some(normals)
+        },
         tris,
         vertex_colors: if vertex_colors.is_empty() {
             None
@@ -926,19 +934,19 @@ fn parse_skin_partition(raw: &[u8]) -> Result<NifSkinPartitionBlock> {
         r.advance(pnt * 6)?; // TrianglesCopy
     }
 
-    let sp_bitangents = if !sp_bx.is_empty() && sp_bx.len() == sp_by.len() && sp_bx.len() == sp_bz.len()
-    {
-        Some(
-            sp_bx
-                .iter()
-                .zip(sp_by.iter())
-                .zip(sp_bz.iter())
-                .map(|((x, y), z)| [*x, *y, *z])
-                .collect(),
-        )
-    } else {
-        None
-    };
+    let sp_bitangents =
+        if !sp_bx.is_empty() && sp_bx.len() == sp_by.len() && sp_bx.len() == sp_bz.len() {
+            Some(
+                sp_bx
+                    .iter()
+                    .zip(sp_by.iter())
+                    .zip(sp_bz.iter())
+                    .map(|((x, y), z)| [*x, *y, *z])
+                    .collect(),
+            )
+        } else {
+            None
+        };
 
     Ok(NifSkinPartitionBlock {
         triangles: all_tris,

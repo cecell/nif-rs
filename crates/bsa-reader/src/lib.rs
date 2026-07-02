@@ -256,9 +256,8 @@ impl BsaArchive {
             let mut pos = 0;
             for _ in 0..file_count {
                 if let Some(end) = name_block[pos..].iter().position(|&b| b == 0) {
-                    file_names.push(
-                        String::from_utf8_lossy(&name_block[pos..pos + end]).to_string(),
-                    );
+                    file_names
+                        .push(String::from_utf8_lossy(&name_block[pos..pos + end]).to_string());
                     pos += end + 1;
                 } else {
                     file_names.push(format!("unknown_{}", file_names.len()));
@@ -450,9 +449,12 @@ impl BsaArchive {
     /// (case-insensitive). Decompresses the data block if necessary.
     pub fn extract(&self, filepath: &str) -> Result<Vec<u8>> {
         let key = filepath.to_lowercase();
-        let entry = self.entries.get(&key).ok_or_else(|| BsaError::FileNotFound {
-            path: filepath.to_string(),
-        })?;
+        let entry = self
+            .entries
+            .get(&key)
+            .ok_or_else(|| BsaError::FileNotFound {
+                path: filepath.to_string(),
+            })?;
         self.read_raw_bytes(entry, entry.size as usize)
     }
 
@@ -461,9 +463,12 @@ impl BsaArchive {
     /// decompression of a large entry.
     pub fn extract_partial(&self, filepath: &str, max_bytes: usize) -> Result<Vec<u8>> {
         let key = filepath.to_lowercase();
-        let entry = self.entries.get(&key).ok_or_else(|| BsaError::FileNotFound {
-            path: filepath.to_string(),
-        })?;
+        let entry = self
+            .entries
+            .get(&key)
+            .ok_or_else(|| BsaError::FileNotFound {
+                path: filepath.to_string(),
+            })?;
         self.read_raw_bytes(entry, max_bytes)
     }
 
@@ -568,7 +573,12 @@ mod tests {
         archive_flags_override: Option<u32>,
         content_type_flags: u32,
     ) -> Vec<u8> {
-        build_minimal_bsa(105, file_entries, archive_flags_override, content_type_flags)
+        build_minimal_bsa(
+            105,
+            file_entries,
+            archive_flags_override,
+            content_type_flags,
+        )
     }
 
     /// Build a minimal valid BSA v104 file in memory with uncompressed entries.
@@ -577,7 +587,12 @@ mod tests {
         archive_flags_override: Option<u32>,
         content_type_flags: u32,
     ) -> Vec<u8> {
-        build_minimal_bsa(104, file_entries, archive_flags_override, content_type_flags)
+        build_minimal_bsa(
+            104,
+            file_entries,
+            archive_flags_override,
+            content_type_flags,
+        )
     }
 
     /// Build a minimal valid BSA file in memory with uncompressed entries.
@@ -600,8 +615,8 @@ mod tests {
         let folder_count = folder_map.len() as u32;
         let file_count: u32 = file_entries.len() as u32;
 
-        let archive_flags = archive_flags_override
-            .unwrap_or(FLAG_HAS_FOLDER_NAMES | FLAG_HAS_FILE_NAMES);
+        let archive_flags =
+            archive_flags_override.unwrap_or(FLAG_HAS_FOLDER_NAMES | FLAG_HAS_FILE_NAMES);
 
         // Compute folder names and file names
         let mut folder_names_bytes: Vec<Vec<u8>> = Vec::new();
@@ -877,10 +892,7 @@ mod tests {
 
     #[test]
     fn test_folder_count_matches() {
-        let archive = make_archive(vec![
-            entry("meshes", "a.nif"),
-            entry("textures", "b.dds"),
-        ]);
+        let archive = make_archive(vec![entry("meshes", "a.nif"), entry("textures", "b.dds")]);
         assert_eq!(archive.folder_count(), 2);
     }
 
@@ -993,11 +1005,7 @@ mod tests {
     #[test]
     fn test_roundtrip_v104_uncompressed() {
         let content = b"v104 test content here";
-        let bsa = build_minimal_bsa_v104(
-            &[("sounds", "test.wav", content)],
-            None,
-            CONTENT_SOUNDS,
-        );
+        let bsa = build_minimal_bsa_v104(&[("sounds", "test.wav", content)], None, CONTENT_SOUNDS);
 
         let dir = std::env::temp_dir().join("bsa_test_roundtrip_v104.bsa");
         std::fs::write(&dir, &bsa).unwrap();
@@ -1016,11 +1024,7 @@ mod tests {
     #[test]
     fn test_extract_partial_caps_at_max_bytes() {
         let content = b"0123456789abcdefghij";
-        let bsa = build_minimal_bsa_v105(
-            &[("data", "file.txt", content)],
-            None,
-            0,
-        );
+        let bsa = build_minimal_bsa_v105(&[("data", "file.txt", content)], None, 0);
 
         let dir = std::env::temp_dir().join("bsa_test_partial.bsa");
         std::fs::write(&dir, &bsa).unwrap();

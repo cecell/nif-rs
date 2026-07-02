@@ -155,7 +155,10 @@ impl NifFile {
     ///
     /// Returns `(material_name, textures, shader_ref)` where `textures` is the
     /// list from the referenced `BSShaderTextureSet` (or empty if none).
-    pub fn shape_material_info(&self, shape: &NifShapeBlock) -> (&str, &[String], Option<&NifShaderBlock>) {
+    pub fn shape_material_info(
+        &self,
+        shape: &NifShapeBlock,
+    ) -> (&str, &[String], Option<&NifShaderBlock>) {
         if shape.shader_ref < 0 {
             return ("", &[], None);
         }
@@ -197,16 +200,15 @@ impl NifFile {
             if t[0].abs() > 0.01 || t[1].abs() > 0.01 || t[2].abs() > 0.01 {
                 // Invert rotation (transpose for orthogonal matrix)
                 let r = st.rotation;
-                let inv_rot: Mat3 = [
-                    r[0], r[3], r[6],
-                    r[1], r[4], r[7],
-                    r[2], r[5], r[8],
-                ];
+                let inv_rot: Mat3 = [r[0], r[3], r[6], r[1], r[4], r[7], r[2], r[5], r[8]];
                 let inv_scale = if st.scale != 0.0 { 1.0 / st.scale } else { 1.0 };
                 // -R^T * t / scale
-                let inv_tx = -(inv_rot[0] * t[0] + inv_rot[3] * t[1] + inv_rot[6] * t[2]) * inv_scale;
-                let inv_ty = -(inv_rot[1] * t[0] + inv_rot[4] * t[1] + inv_rot[7] * t[2]) * inv_scale;
-                let inv_tz = -(inv_rot[2] * t[0] + inv_rot[5] * t[1] + inv_rot[8] * t[2]) * inv_scale;
+                let inv_tx =
+                    -(inv_rot[0] * t[0] + inv_rot[3] * t[1] + inv_rot[6] * t[2]) * inv_scale;
+                let inv_ty =
+                    -(inv_rot[1] * t[0] + inv_rot[4] * t[1] + inv_rot[7] * t[2]) * inv_scale;
+                let inv_tz =
+                    -(inv_rot[2] * t[0] + inv_rot[5] * t[1] + inv_rot[8] * t[2]) * inv_scale;
                 return Some(([inv_tx, inv_ty, inv_tz], inv_rot, inv_scale));
             }
         }
@@ -331,25 +333,39 @@ impl NifFile {
             if shape.tris.is_empty() && !partition.triangles.is_empty() {
                 plan.tris = Some(partition.triangles.clone());
             }
-            if shape.verts.is_empty() && let Some(v) = partition.verts.as_ref() {
+            if shape.verts.is_empty()
+                && let Some(v) = partition.verts.as_ref()
+            {
                 plan.verts = Some(v.clone());
             }
-            if shape.normals.is_none() && let Some(n) = partition.normals.as_ref() {
+            if shape.normals.is_none()
+                && let Some(n) = partition.normals.as_ref()
+            {
                 plan.normals = Some(n.clone());
             }
-            if shape.uvs.is_none() && let Some(u) = partition.uvs.as_ref() {
+            if shape.uvs.is_none()
+                && let Some(u) = partition.uvs.as_ref()
+            {
                 plan.uvs = Some(u.clone());
             }
-            if shape.tangents.is_none() && let Some(t) = partition.tangents.as_ref() {
+            if shape.tangents.is_none()
+                && let Some(t) = partition.tangents.as_ref()
+            {
                 plan.tangents = Some(t.clone());
             }
-            if shape.bitangents.is_none() && let Some(b) = partition.bitangents.as_ref() {
+            if shape.bitangents.is_none()
+                && let Some(b) = partition.bitangents.as_ref()
+            {
                 plan.bitangents = Some(b.clone());
             }
-            if shape.bone_weights.is_none() && let Some(bw) = partition.bone_weights.as_ref() {
+            if shape.bone_weights.is_none()
+                && let Some(bw) = partition.bone_weights.as_ref()
+            {
                 plan.bone_weights = Some(bw.clone());
             }
-            if shape.bone_indices.is_none() && let Some(bi) = partition.bone_indices.as_ref() {
+            if shape.bone_indices.is_none()
+                && let Some(bi) = partition.bone_indices.as_ref()
+            {
                 plan.bone_indices = Some(bi.clone());
             }
 
@@ -573,7 +589,10 @@ mod tests {
         let err = NifFile::from_bytes(&[], "empty.nif").unwrap_err();
         // Should fail — empty is not a valid NIF.
         assert!(
-            matches!(err, NifError::Io(_) | NifError::BinaryRead(_) | NifError::InvalidFormat { .. }),
+            matches!(
+                err,
+                NifError::Io(_) | NifError::BinaryRead(_) | NifError::InvalidFormat { .. }
+            ),
             "expected error for empty input"
         );
     }

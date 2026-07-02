@@ -102,7 +102,10 @@ fn test_voices_bsa_extract_first_file() {
     let archive = BsaArchive::open(&bsa_path).expect("open Voices BSA");
 
     // Pick the first entry and extract it
-    let first_entry = archive.entries().next().expect("archive should have entries");
+    let first_entry = archive
+        .entries()
+        .next()
+        .expect("archive should have entries");
     let filepath = first_entry.filepath.clone();
     let declared_size = first_entry.size;
 
@@ -114,7 +117,8 @@ fn test_voices_bsa_extract_first_file() {
     let bytes = archive.extract(&filepath).expect("extract first file");
     assert!(!bytes.is_empty(), "extracted file should not be empty");
     assert_eq!(
-        bytes.len() as u64, declared_size,
+        bytes.len() as u64,
+        declared_size,
         "extracted size should match declared uncompressed size"
     );
 }
@@ -133,7 +137,9 @@ fn test_voices_bsa_extract_partial() {
     let filepath = first_entry.filepath.clone();
 
     let full = archive.extract(&filepath).expect("full extract");
-    let head = archive.extract_partial(&filepath, 16).expect("partial extract");
+    let head = archive
+        .extract_partial(&filepath, 16)
+        .expect("partial extract");
     let expected_len = 16.min(full.len());
     assert_eq!(head.len(), expected_len);
     assert_eq!(&head[..], &full[..expected_len]);
@@ -207,7 +213,11 @@ fn test_voices_bsa_get_entry() {
     assert_eq!(looked_up.filepath, path);
     assert_eq!(looked_up.size, first.size);
 
-    assert!(archive.get_entry("completely\\nonexistent\\file.fuz").is_none());
+    assert!(
+        archive
+            .get_entry("completely\\nonexistent\\file.fuz")
+            .is_none()
+    );
 }
 
 #[test]
@@ -305,7 +315,10 @@ fn test_scan_all_game_bsas() {
         }
     }
 
-    eprintln!("Scanned {total_bsas} BSAs, {total_files} total files, {} errors", errors.len());
+    eprintln!(
+        "Scanned {total_bsas} BSAs, {total_files} total files, {} errors",
+        errors.len()
+    );
     for err in &errors {
         eprintln!("  ERROR: {err}");
     }

@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use nif_header::{NifBlock, NifFile, NifError};
+use nif_header::{NifBlock, NifError, NifFile};
 
 /// All 20 NIF files in test_assets/nif_samples/ (21 entries — two
 /// Sport_Bracelet variants, two zenitharamulet variants, etc.)
@@ -75,7 +75,8 @@ fn test_header_fields_for_all_samples() {
     for path in &files {
         let nif = NifFile::from_file(path).expect("parse ok");
         assert_eq!(
-            nif.version, 0x14020007,
+            nif.version,
+            0x14020007,
             "{}: expected version 0x14020007, got {:#x}",
             path.display(),
             nif.version
@@ -210,14 +211,25 @@ fn test_unknown_block_types_are_other() {
     // Parse all files and verify that any block type we encounter as Other
     // is truly not one of the known types.
     let known = [
-        "NiNode", "BSFadeNode", "BSLeafAnimNode", "BSTreeNode",
-        "BSMultiBoundNode", "BSOrderedNode", "BSValueNode",
-        "BSBlastNode", "BSDamageStage", "BSDebrisNode",
+        "NiNode",
+        "BSFadeNode",
+        "BSLeafAnimNode",
+        "BSTreeNode",
+        "BSMultiBoundNode",
+        "BSOrderedNode",
+        "BSValueNode",
+        "BSBlastNode",
+        "BSDamageStage",
+        "BSDebrisNode",
         "BSMasterParticleSystem",
-        "BSTriShape", "BSDynamicTriShape", "BSMeshLODTriShape", "BSSubIndexTriShape",
+        "BSTriShape",
+        "BSDynamicTriShape",
+        "BSMeshLODTriShape",
+        "BSSubIndexTriShape",
         "BSLightingShaderProperty",
         "BSShaderTextureSet",
-        "NiSkinInstance", "BSDismemberSkinInstance",
+        "NiSkinInstance",
+        "BSDismemberSkinInstance",
         "NiSkinData",
         "NiSkinPartition",
     ];
@@ -230,7 +242,10 @@ fn test_unknown_block_types_are_other() {
                 other_types.insert(block_type.clone());
                 // Verify we can still get the block_type_name for it.
                 let name = nif.block_type_name(i);
-                assert!(name.is_some(), "block_type_name should work for Other blocks");
+                assert!(
+                    name.is_some(),
+                    "block_type_name should work for Other blocks"
+                );
                 assert_eq!(name.unwrap(), block_type);
             }
         }
