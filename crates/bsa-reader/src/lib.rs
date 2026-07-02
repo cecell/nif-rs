@@ -694,7 +694,7 @@ mod tests {
         // during sequential reading — the reader reads folder records, then
         // sequentially reads file record blocks. So we can set it to 0 here
         // for test purposes.
-        for (_folder_name, entries) in &folder_map {
+        for entries in folder_map.values() {
             let name_hash: u64 = 0; // dummy hash
             let fc = entries.len() as u32;
             out.extend_from_slice(&name_hash.to_le_bytes());
