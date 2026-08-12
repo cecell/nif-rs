@@ -1,0 +1,221 @@
+//! NIF block data types.
+//!
+//! The Python reference uses a class hierarchy with `NifBlock` as a shared
+//! base. In Rust we represent the union with a single [`NifBlock`] enum where
+//! each variant carries a dedicated struct. Block types that the parser does
+//! not know how to decode are preserved as [`NifBlock::Other`] — their raw
+//! bytes are stored so that downstream tooling can still inspect them, and
+//! (more importantly) so that block indices referenced from other blocks stay
+//! aligned with the on-disk layout.
+
+/// A 3-component position / translation vector.
+pub type Vec3 = [f32; 3];
+
+/// A 3x3 rotation matrix stored row-major as nine floats.
+pub type Mat3 = [f32; 9];
+
+/// 4-channel normalised RGBA colour.
+pub type Rgba = [f32; 4];
+
+/// A single NIF scene-graph block.
+///
+/// Variants correspond to block-type families in the on-disk NIF. Unknown
+/// block types are stored verbatim as [`NifBlock::Other`].
+#[derive(Debug, Clone)]
+pub enum NifBlock {
+    /// `NiNode` / `BSFadeNode` / similar scene-graph nodes with children.
+    Node(NifNodeBlock),
+    /// `BSTriShape` and its variants — geometry with vertices and triangles.
+    Shape(NifShapeBlock),
+    /// `BSLightingShaderProperty` — material / shader properties.
+    Shader(NifShaderBlock),
+    /// `BSShaderTextureSet` — set of texture paths for a shader.
+    TextureSet(NifTextureSetBlock),
+    /// `NiSkinInstance` / `BSDismemberSkinInstance` — binds a shape to a
+    /// skeleton and skin-partition block.
+    SkinInstance(NifSkinInstanceBlock),
+    /// `NiSkinData` — overall and per-bone bind-pose transforms.
+    SkinData(NifSkinDataBlock),
+    /// `NiSkinPartition` — triangles / vertex data for skinned meshes.
+    SkinPartition(NifSkinPartitionBlock),
+    /// Any block type the parser does not know how to decode. The raw bytes
+    /// are preserved so that downstream code can still inspect or re-export
+    /// them, and so that block-index references remain valid.
+    Other {
+        /// Block-type string from the NIF's block-type table.
+        block_type: String,
+        /// Raw on-disk bytes for this block (size taken from the NIF's
+        /// per-block size table).
+        raw: Vec<u8>,
+    },
+}
+
+impl NifBlock {
+    /// Return the NIF block-type string (e.g. `"BSTriShape"`) for any variant.
+    pub fn block_type(&self) -> &str {
+        match self {
+            NifBlock::Node(b) => &b.block_type,
+            NifBlock::Shape(b) => &b.block_type,
+            NifBlock::Shader(b) => &b.block_type,
+            NifBlock::TextureSet(_) => "BSShaderTextureSet",
+            NifBlock::SkinInstance(b) => &b.block_type,
+            NifBlock::SkinData(_) => "NiSkinData",
+            NifBlock::SkinPartition(_) => "NiSkinPartition",
+            NifBlock::Other { block_type, .. } => block_type,
+        }
+    }
+}
+
+/// `NiNode` / `BSFadeNode` — a scene-graph node carrying a transform and a
+/// list of child block indices.
+#[derive(Debug, Clone)]
+pub struct NifNodeBlock {
+    /// Concrete block-type name from the NIF (e.g. `"BSFadeNode"`).
+    pub block_type: String,
+    /// Resolved name string (may be empty).
+    pub name: String,
+    /// Translation in parent-local space.
+    pub translation: Vec3,
+    /// Row-major 3x3 rotation matrix.
+    pub rotation: Mat3,
+    /// Uniform scale factor.
+    pub scale: f32,
+    /// Indices into [`crate::NifFile::blocks`] of the child blocks.
+    pub children: Vec<i32>,
+}
+
+/// `BSTriShape` / `BSDynamicTriShape` / `BSMeshLODTriShape` — geometry block.
+#[derive(Debug, Clone)]
+pub struct NifShapeBlock {
+    /// Concrete block-type name from the NIF (e.g. `"BSTriShape"`).
+    pub block_type: String,
+    /// Resolved name string.
+    pub name: String,
+    /// Translation in parent-local space.
+    pub translation: Vec3,
+    /// Row-major 3x3 rotation matrix.
+    pub rotation: Mat3,
+    /// Uniform scale factor.
+    pub scale: f32,
+    /// Vertex positions in shape-local space.
+    pub verts: Vec<Vec3>,
+    /// Optional normals, one per vertex.
+    pub normals: Option<Vec<Vec3>>,
+    /// Triangle list — each tuple is three vertex indices.
+    pub tris: Vec<[u16; 3]>,
+    /// Optional per-vertex RGBA colour.
+    pub vertex_colors: Option<Vec<Rgba>>,
+    /// Optional per-vertex UVs.
+    pub uvs: Option<Vec<[f32; 2]>>,
+    /// Optional per-vertex tangents.
+    pub tangents: Option<Vec<Vec3>>,
+    /// Optional per-vertex bitangents.
+    pub bitangents: Option<Vec<Vec3>>,
+    /// Block index of the `NiSkinInstance`, or `-1` if unskinned.
+    pub skin_ref: i32,
+    /// Block index of the `BSLightingShaderProperty`, or `-1`.
+    pub shader_ref: i32,
+    /// Block index of the alpha-property block, or `-1`.
+    pub alpha_ref: i32,
+    /// Per-vertex bone weights (four per vertex) for skinned shapes.
+    pub bone_weights: Option<Vec<[f32; 4]>>,
+    /// Per-vertex bone indices (four per vertex) for skinned shapes.
+    pub bone_indices: Option<Vec<[u8; 4]>>,
+}
+
+/// `BSLightingShaderProperty` — material / shader information for a shape.
+#[derive(Debug, Clone)]
+pub struct NifShaderBlock {
+    /// Concrete block-type name (e.g. `"BSLightingShaderProperty"`).
+    pub block_type: String,
+    /// Resolved name string.
+    pub name: String,
+    /// Shader sub-type enum value.
+    pub shader_type: u32,
+    /// Block index of a `BSShaderTextureSet`, or `-1`.
+    pub texture_set_ref: i32,
+    /// First 32-bit shader flags word.
+    pub shader_flags_1: u32,
+    /// Second 32-bit shader flags word.
+    pub shader_flags_2: u32,
+    /// UV offset applied to texture sampling (U, V).
+    pub uv_offset: [f32; 2],
+    /// UV scale applied to texture sampling (U, V).
+    pub uv_scale: [f32; 2],
+    /// Emissive colour (R, G, B).
+    pub emissive_color: Vec3,
+    /// Emissive colour multiplier.
+    pub emissive_mult: f32,
+    /// Glossiness exponent.
+    pub glossiness: f32,
+    /// Specular strength scalar.
+    pub specular_strength: f32,
+    /// Specular colour tint (R, G, B).
+    pub specular_color: Vec3,
+}
+
+/// `BSShaderTextureSet` — list of texture paths referenced by a shader block.
+#[derive(Debug, Clone)]
+pub struct NifTextureSetBlock {
+    /// Texture paths (typically 9 slots: diffuse, normal, glow, etc.).
+    pub textures: Vec<String>,
+}
+
+/// `NiSkinInstance` / `BSDismemberSkinInstance` — links a shape to its skin
+/// data and skin partition blocks.
+#[derive(Debug, Clone)]
+pub struct NifSkinInstanceBlock {
+    /// Concrete block-type name from the NIF.
+    pub block_type: String,
+    /// Block index of the `NiSkinData`, or `-1`.
+    pub skin_data_ref: i32,
+    /// Block index of the `NiSkinPartition`, or `-1`.
+    pub skin_partition_ref: i32,
+    /// Block index of the skeleton-root node, or `-1`.
+    pub skeleton_root_ref: i32,
+    /// Block indices of the bone `NiNode`s used by this skin.
+    pub bone_refs: Vec<i32>,
+}
+
+/// `NiSkinData` — overall skin transform and per-bone bind-pose transforms.
+#[derive(Debug, Clone)]
+pub struct NifSkinDataBlock {
+    /// The overall skin transform (rotation, translation, scale).
+    pub overall_transform: SkinTransform,
+    /// Per-bone bind-pose transforms, one per bone.
+    pub bone_transforms: Vec<SkinTransform>,
+}
+
+/// A skin-space transform: rotation, translation and uniform scale.
+#[derive(Debug, Clone, Copy)]
+pub struct SkinTransform {
+    /// Row-major 3x3 rotation matrix.
+    pub rotation: Mat3,
+    /// Translation vector.
+    pub translation: Vec3,
+    /// Uniform scale factor.
+    pub scale: f32,
+}
+
+/// `NiSkinPartition` — triangle list and optional vertex data for skinned
+/// meshes. In SSE the vertex data lives in a single global block shared by
+/// every partition.
+#[derive(Debug, Clone)]
+pub struct NifSkinPartitionBlock {
+    /// Aggregated triangle list across every partition.
+    pub triangles: Vec<[u16; 3]>,
+    /// Optional global vertex positions.
+    pub verts: Option<Vec<Vec3>>,
+    /// Optional global vertex normals.
+    pub normals: Option<Vec<Vec3>>,
+    /// Optional global vertex UVs.
+    pub uvs: Option<Vec<[f32; 2]>>,
+    /// Optional global vertex tangents.
+    pub tangents: Option<Vec<Vec3>>,
+    /// Optional global vertex bitangents.
+    pub bitangents: Option<Vec<Vec3>>,
+    /// Optional per-vertex bone weights.
+    pub bone_weights: Option<Vec<[f32; 4]>>,
+    /// Optional per-vertex bone indices.
+    pub bone_indices: Option<Vec<[u8; 4]>>,
+}
