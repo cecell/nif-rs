@@ -610,6 +610,29 @@ fn parse_shape(
 }
 
 fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifShaderBlock> {
+    // Diagnostic: NIF_DUMP_SHADER=1 prints the raw BSLightingShaderProperty body
+    // as a float stream so the true SSE field layout (shader_type position,
+    // Environment Map Scale offset) can be located empirically.
+    if std::env::var("NIF_DUMP_SHADER").as_deref() == Ok("1")
+        && type_name == "BSLightingShaderProperty"
+    {
+        eprintln!("=== {type_name} body: {} bytes ===", raw.len());
+        for (i, chunk) in raw.chunks(4).enumerate() {
+            if chunk.len() < 4 {
+                break;
+            }
+            let b = [chunk[0], chunk[1], chunk[2], chunk[3]];
+            let f = f32::from_le_bytes(b);
+            let u = u32::from_le_bytes(b);
+            eprintln!(
+                "  [off {:>3}] f={:>14.5}  u={:<11} hex={:08x}",
+                i * 4,
+                f,
+                u,
+                u
+            );
+        }
+    }
     let mut r = Br::new(raw);
     let name_idx = r.read_i32_le()?;
     let name = resolve_string(strings, name_idx);
@@ -627,18 +650,27 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
     // Texture-set ref
     let texture_set_ref = r.read_i32_le()?;
 
-    // The remaining fields are decoded only when enough bytes are left,
-    // mirroring the defensive layout of the Python reference.
-    let mut shader_type: u32 = 0;
+    // Remaining fields, decoded defensively (only when enough bytes remain).
+    //
+    // ⚠ LAYOUT (verified 2026-08-12 by raw-byte decode of real SSE meshes — the
+    // Python reference this was ported from had a phantom `shader_type` read here
+    // that misaligned every field by 4 bytes: it corrupted glossiness (read 1.0
+    // instead of e.g. 80/720), specular colour (read the strength into blue →
+    // WineBottle01B [1,1,1]→[1,1,3]) and strength). The SSE `BSLightingShaderProperty`
+    // body has NO shader-type field at this offset; the true order right after the
+    // texture-set ref is:
+    //   emissive_color(3f) · emissive_mult(f) · texture_clamp(u32) · alpha(f) ·
+    //   refraction_strength(f) · glossiness(f) · specular_color(3f) ·
+    //   specular_strength(f) · lighting_effect_1(f) · lighting_effect_2(f) ·
+    //   [environment_map_scale(f) — present only when env-mapping is active].
+    let shader_type: u32 = 0; // not reliably decodable here; see field doc.
     let mut emissive_color: Vec3 = [0.0, 0.0, 0.0];
     let mut emissive_mult: f32 = 1.0;
     let mut glossiness: f32 = 80.0;
     let mut specular_strength: f32 = 1.0;
     let mut specular_color: Vec3 = [1.0, 1.0, 1.0];
+    let mut env_map_scale: f32 = 1.0;
 
-    if r.remaining() >= 4 {
-        shader_type = r.read_u32_le()?;
-    }
     if r.remaining() >= 12 {
         emissive_color = r.read_vec3()?;
     }
@@ -646,7 +678,7 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
         emissive_mult = r.read_f32_le()?;
     }
     if r.remaining() >= 4 {
-        r.advance(4)?; // texture clamp mode
+        r.advance(4)?; // texture clamp mode (u32)
     }
     if r.remaining() >= 12 {
         r.advance(8)?; // alpha + refraction strength
@@ -657,6 +689,13 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
     }
     if r.remaining() >= 4 {
         specular_strength = r.read_f32_le()?;
+    }
+    // Lighting Effect 1 & 2 (soft lighting / rim), then Environment Map Scale.
+    if r.remaining() >= 8 {
+        r.advance(8)?; // lighting effect 1 + 2
+    }
+    if r.remaining() >= 4 {
+        env_map_scale = r.read_f32_le()?;
     }
 
     Ok(NifShaderBlock {
@@ -673,6 +712,7 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
         glossiness,
         specular_strength,
         specular_color,
+        env_map_scale,
     })
 }
 

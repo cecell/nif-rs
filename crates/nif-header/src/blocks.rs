@@ -130,7 +130,11 @@ pub struct NifShaderBlock {
     pub block_type: String,
     /// Resolved name string.
     pub name: String,
-    /// Shader sub-type enum value.
+    /// Skyrim shader sub-type (`BSLightingShaderType`): 0 = Default, 1 =
+    /// Environment Map, 5 = Eye Environment Map, … ⚠ NOT reliably decoded for
+    /// SSE `BSLightingShaderProperty` (the on-disk field is not at a fixed
+    /// post-header offset); currently left 0. Env-mapping is instead gated on the
+    /// SLSF1 Environment_Mapping flag (`shader_flags_1 & 0x80`).
     pub shader_type: u32,
     /// Block index of a `BSShaderTextureSet`, or `-1`.
     pub texture_set_ref: i32,
@@ -152,6 +156,10 @@ pub struct NifShaderBlock {
     pub specular_strength: f32,
     /// Specular colour tint (R, G, B).
     pub specular_color: Vec3,
+    /// Environment Map Scale (`envReflection` in NifSkope) — strength of the
+    /// cubemap reflection. The trailing float of a `BSLightingShaderProperty`
+    /// body when Environment_Mapping is active; defaults to 1.0 when absent.
+    pub env_map_scale: f32,
 }
 
 /// `BSShaderTextureSet` — list of texture paths referenced by a shader block.
