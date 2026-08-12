@@ -160,6 +160,9 @@ pub struct NifShaderBlock {
     /// cubemap reflection. The trailing float of a `BSLightingShaderProperty`
     /// body when Environment_Mapping is active; defaults to 1.0 when absent.
     pub env_map_scale: f32,
+    /// `BSEffectShaderProperty` inline **Source Texture** path (the effect/decal
+    /// texture, e.g. candle smoke). `None` for `BSLightingShaderProperty`.
+    pub source_texture: Option<String>,
 }
 
 /// `BSShaderTextureSet` — list of texture paths referenced by a shader block.

@@ -326,10 +326,11 @@ pub(crate) fn parse_block(
         return parse_shape(type_name, raw, strings, bs_version).map(NifBlock::Shape);
     }
     if is_shader_type(type_name) {
-        // Only BSLightingShaderProperty decodes fully; everything else
-        // falls through to Other.
         if type_name == "BSLightingShaderProperty" {
             return parse_shader(type_name, raw, strings).map(NifBlock::Shader);
+        }
+        if type_name == "BSEffectShaderProperty" {
+            return Ok(NifBlock::Shader(parse_effect_shader(type_name, raw)));
         }
     }
     if type_name == "BSShaderTextureSet" {
@@ -360,6 +361,7 @@ fn is_node_type(t: &str) -> bool {
         t,
         "NiNode"
             | "BSFadeNode"
+            | "NiBillboardNode"
             | "BSLeafAnimNode"
             | "BSTreeNode"
             | "BSMultiBoundNode"
@@ -713,7 +715,50 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
         specular_strength,
         specular_color,
         env_map_scale,
+        source_texture: None,
     })
+}
+
+/// Parse a `BSEffectShaderProperty` far enough to recover its **Source Texture**
+/// path (the effect/decal texture — smoke, fire, glow, magic). The block stores
+/// it as an inline SizedString (`u32` length + bytes), but the preceding fields
+/// (and thus its offset) vary by version, so we scan for the first
+/// texture-path-looking SizedString rather than hard-code an offset.
+fn parse_effect_shader(type_name: &str, raw: &[u8]) -> NifShaderBlock {
+    let mut source_texture = None;
+    let mut i = 0usize;
+    while i + 4 <= raw.len() {
+        let len = u32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]) as usize;
+        if (4..=256).contains(&len) && i + 4 + len <= raw.len() {
+            let bytes = &raw[i + 4..i + 4 + len];
+            if bytes.iter().all(|&c| (0x20..0x7f).contains(&c)) {
+                let s = String::from_utf8_lossy(bytes);
+                let low = s.to_ascii_lowercase();
+                if low.ends_with(".dds") && (low.contains("textures") || low.contains('\\')) {
+                    source_texture = Some(s.into_owned());
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    NifShaderBlock {
+        block_type: type_name.to_string(),
+        name: String::new(),
+        shader_type: 0,
+        texture_set_ref: -1,
+        shader_flags_1: 0,
+        shader_flags_2: 0,
+        uv_offset: [0.0, 0.0],
+        uv_scale: [1.0, 1.0],
+        emissive_color: [1.0, 1.0, 1.0],
+        emissive_mult: 1.0,
+        glossiness: 30.0,
+        specular_strength: 0.0,
+        specular_color: [0.0, 0.0, 0.0],
+        env_map_scale: 1.0,
+        source_texture,
+    }
 }
 
 fn parse_texture_set(raw: &[u8]) -> Result<NifTextureSetBlock> {
