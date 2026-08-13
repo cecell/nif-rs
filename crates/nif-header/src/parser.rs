@@ -945,33 +945,33 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
         specular_color,
         env_map_scale,
         source_texture: None,
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        base_color_scale: 1.0,
     })
 }
 
-/// Parse a `BSEffectShaderProperty` far enough to recover its **Source Texture**
-/// path (the effect/decal texture — smoke, fire, glow, magic). The block stores
-/// it as an inline SizedString (`u32` length + bytes), but the preceding fields
-/// (and thus its offset) vary by version, so we scan for the first
-/// texture-path-looking SizedString rather than hard-code an offset.
+/// Fields recovered from a structural SSE `BSEffectShaderProperty` decode.
+struct EffectSse {
+    sf1: u32,
+    sf2: u32,
+    uv_offset: [f32; 2],
+    uv_scale: [f32; 2],
+    source_texture: Option<String>,
+    base_color: [f32; 4],
+    base_color_scale: f32,
+}
+
+/// Parse a `BSEffectShaderProperty`. Recovers the inline **Source Texture** path
+/// (smoke/fire/glow/decal texture) AND the **Base Color** tint + **Base Color
+/// Scale** — the tint is what makes an Embers fire orange over a grey glow
+/// texture (`mx_lightglow`), or gives a decal its colour/alpha.
+///
+/// Preferred path is a sequential SSE decode (`decode_effect_sse`); if that
+/// doesn't land on sane data (LE meshes, Fallout-version effect shaders whose
+/// field order differs), fall back to a heuristic scan that recovers only the
+/// source texture and leaves the tint at its identity `[1; 4]` default.
 fn parse_effect_shader(type_name: &str, raw: &[u8]) -> NifShaderBlock {
-    let mut source_texture = None;
-    let mut i = 0usize;
-    while i + 4 <= raw.len() {
-        let len = u32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]) as usize;
-        if (4..=256).contains(&len) && i + 4 + len <= raw.len() {
-            let bytes = &raw[i + 4..i + 4 + len];
-            if bytes.iter().all(|&c| (0x20..0x7f).contains(&c)) {
-                let s = String::from_utf8_lossy(bytes);
-                let low = s.to_ascii_lowercase();
-                if low.ends_with(".dds") && (low.contains("textures") || low.contains('\\')) {
-                    source_texture = Some(s.into_owned());
-                    break;
-                }
-            }
-        }
-        i += 1;
-    }
-    NifShaderBlock {
+    let mut block = NifShaderBlock {
         block_type: type_name.to_string(),
         name: String::new(),
         shader_type: 0,
@@ -986,8 +986,135 @@ fn parse_effect_shader(type_name: &str, raw: &[u8]) -> NifShaderBlock {
         specular_strength: 0.0,
         specular_color: [0.0, 0.0, 0.0],
         env_map_scale: 1.0,
-        source_texture,
+        source_texture: None,
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        base_color_scale: 1.0,
+    };
+    // Diagnostic: NIF_DUMP_SHADER=effect prints the raw body + the decode result
+    // so the SSE field offsets can be verified against a real mesh.
+    if std::env::var("NIF_DUMP_SHADER").as_deref() == Ok("effect") {
+        eprint!("EFFECT raw ({} bytes):", raw.len());
+        for (i, b) in raw.iter().enumerate() {
+            if i % 16 == 0 {
+                eprint!("\n  {i:04}: ");
+            }
+            eprint!("{b:02x} ");
+        }
+        eprintln!();
+        eprintln!("  decode_effect_sse -> {:?}", {
+            decode_effect_sse(raw).map(|d| (d.source_texture, d.base_color, d.base_color_scale))
+        });
     }
+    if let Some(dec) = decode_effect_sse(raw) {
+        block.shader_flags_1 = dec.sf1;
+        block.shader_flags_2 = dec.sf2;
+        block.uv_offset = dec.uv_offset;
+        block.uv_scale = dec.uv_scale;
+        block.source_texture = dec.source_texture;
+        block.base_color = dec.base_color;
+        block.base_color_scale = dec.base_color_scale;
+    } else {
+        block.source_texture = scan_source_texture(raw);
+    }
+    block
+}
+
+/// Sequential decode of an SSE `BSEffectShaderProperty` body (bs_version < 132:
+/// no `Num SF1`/`SF2` CRC arrays, no `BS_GTE_130` env-map SizedStrings). Layout
+/// after the shared `NiObjectNET` prefix (verified against `nifxml/nif.xml`):
+/// Shader Flags 1/2, UV Offset, UV Scale, Source Texture (SizedString),
+/// 4 control bytes, 4 falloff floats, **Base Color (Color4)**, **Base Color
+/// Scale (float)**. Returns `None` if any read fails or the recovered values
+/// aren't sane (a sign the layout wasn't SSE-shaped) so the caller can fall back.
+fn decode_effect_sse(raw: &[u8]) -> Option<EffectSse> {
+    let mut r = Br::new(raw);
+    // NiObjectNET prefix (SSE, string table): Name (i32), Num Extra Data List
+    // (u32) + that many Extra Data refs (i32 each), Controller (i32). Reading the
+    // count keeps the offsets right for animated effect shaders that carry extra
+    // data / a colour controller, unlike a fixed advance.
+    r.read_i32_le().ok()?; // Name (string ref)
+    let num_extra = r.read_u32_le().ok()?;
+    if num_extra > 64 {
+        return None; // implausible → the layout isn't SSE-shaped; fall back
+    }
+    r.advance(num_extra as usize * 4).ok()?; // Extra Data List refs
+    r.read_i32_le().ok()?; // Controller ref
+    let sf1 = r.read_u32_le().ok()?;
+    let sf2 = r.read_u32_le().ok()?;
+    let uv_offset = [r.read_f32_le().ok()?, r.read_f32_le().ok()?];
+    let uv_scale = [r.read_f32_le().ok()?, r.read_f32_le().ok()?];
+    let source_texture = read_effect_sized_string(&mut r)?;
+    r.advance(4).ok()?; // texture clamp mode + lighting influence + env-map min LOD + unused
+    r.advance(16).ok()?; // falloff start/stop angle + start/stop opacity
+    let base_color = [
+        r.read_f32_le().ok()?,
+        r.read_f32_le().ok()?,
+        r.read_f32_le().ok()?,
+        r.read_f32_le().ok()?,
+    ];
+    let base_color_scale = r.read_f32_le().ok()?;
+    let sane = base_color
+        .iter()
+        .all(|c| c.is_finite() && (-0.001..=64.0).contains(c))
+        && base_color_scale.is_finite()
+        && (0.0..=360.0).contains(&base_color_scale)
+        && uv_scale.iter().all(|s| s.is_finite());
+    if !sane {
+        return None;
+    }
+    Some(EffectSse {
+        sf1,
+        sf2,
+        uv_offset,
+        uv_scale,
+        source_texture,
+        base_color,
+        base_color_scale,
+    })
+}
+
+/// Read a NIF `SizedString` (`u32` length + bytes) as a texture path. Returns
+/// `Some(None)` for an empty string, `Some(Some(path))` for a printable one, and
+/// `None` (decode failure → caller falls back) if the length or bytes look wrong.
+fn read_effect_sized_string(r: &mut Br<'_>) -> Option<Option<String>> {
+    let len = r.read_u32_le().ok()? as usize;
+    if len > 4096 {
+        return None;
+    }
+    if len == 0 {
+        return Some(None);
+    }
+    r.need(len).ok()?;
+    let bytes = &r.data[r.pos..r.pos + len];
+    if !bytes.iter().all(|&c| c == 0 || (0x20..0x7f).contains(&c)) {
+        return None;
+    }
+    r.pos += len;
+    let s = String::from_utf8_lossy(bytes)
+        .trim_end_matches('\0')
+        .to_string();
+    Some(if s.is_empty() { None } else { Some(s) })
+}
+
+/// Heuristic fallback: scan for the first texture-path-looking SizedString when
+/// the structural decode can't be trusted. Recovers only the source texture.
+fn scan_source_texture(raw: &[u8]) -> Option<String> {
+    let mut i = 0usize;
+    while i + 4 <= raw.len() {
+        let len = u32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]) as usize;
+        if (4..=256).contains(&len) && i + 4 + len <= raw.len() {
+            let bytes = &raw[i + 4..i + 4 + len];
+            if bytes.iter().all(|&c| (0x20..0x7f).contains(&c)) {
+                let s = String::from_utf8_lossy(bytes);
+                let low = s.to_ascii_lowercase();
+                if low.ends_with(".dds") && (low.contains("textures") || low.contains('\\')) {
+                    return Some(s.into_owned());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn parse_texture_set(raw: &[u8]) -> Result<NifTextureSetBlock> {
@@ -1360,5 +1487,62 @@ mod strip_tests {
         let mut tris = Vec::new();
         strip_to_tris(&[0, 1], &mut tris);
         assert!(tris.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod effect_shader_tests {
+    use super::parse_effect_shader;
+
+    /// Build a minimal SSE `BSEffectShaderProperty` body with the given source
+    /// texture, Base Color and Base Color Scale.
+    fn build_effect(src: &str, base_color: [f32; 4], scale: f32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // NiObjectNET Name ref
+        b.extend_from_slice(&0u32.to_le_bytes()); // Num Extra Data List = 0
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Controller ref = -1
+        b.extend_from_slice(&0x40000000u32.to_le_bytes()); // Shader Flags 1
+        b.extend_from_slice(&0x20u32.to_le_bytes()); // Shader Flags 2
+        b.extend_from_slice(&0.0f32.to_le_bytes()); // UV offset U
+        b.extend_from_slice(&0.0f32.to_le_bytes()); // UV offset V
+        b.extend_from_slice(&1.0f32.to_le_bytes()); // UV scale U
+        b.extend_from_slice(&1.0f32.to_le_bytes()); // UV scale V
+        b.extend_from_slice(&(src.len() as u32).to_le_bytes()); // Source Texture len
+        b.extend_from_slice(src.as_bytes()); // Source Texture bytes
+        b.extend_from_slice(&[3, 255, 0, 0]); // 4 control bytes
+        for _ in 0..4 {
+            b.extend_from_slice(&1.0f32.to_le_bytes()); // 4 falloff floats
+        }
+        for c in base_color {
+            b.extend_from_slice(&c.to_le_bytes()); // Base Color (Color4)
+        }
+        b.extend_from_slice(&scale.to_le_bytes()); // Base Color Scale
+        b
+    }
+
+    #[test]
+    fn recovers_base_color_and_source_texture() {
+        let raw = build_effect(
+            "textures\\fx\\fxfirelight01.dds",
+            [1.0, 0.45, 0.1, 1.0],
+            2.5,
+        );
+        let sh = parse_effect_shader("BSEffectShaderProperty", &raw);
+        assert_eq!(
+            sh.source_texture.as_deref(),
+            Some("textures\\fx\\fxfirelight01.dds")
+        );
+        assert_eq!(sh.base_color, [1.0, 0.45, 0.1, 1.0]);
+        assert_eq!(sh.base_color_scale, 2.5);
+    }
+
+    #[test]
+    fn garbage_falls_back_to_identity_tint() {
+        // A body too short / not SSE-shaped must not fabricate a tint; it stays
+        // at the identity default so effects render as they did before the decode.
+        let raw = vec![0u8; 8];
+        let sh = parse_effect_shader("BSEffectShaderProperty", &raw);
+        assert_eq!(sh.base_color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(sh.base_color_scale, 1.0);
     }
 }

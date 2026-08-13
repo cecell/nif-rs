@@ -168,6 +168,14 @@ pub struct NifShaderBlock {
     /// `BSEffectShaderProperty` inline **Source Texture** path (the effect/decal
     /// texture, e.g. candle smoke). `None` for `BSLightingShaderProperty`.
     pub source_texture: Option<String>,
+    /// `BSEffectShaderProperty` **Base Color** (RGBA tint). Multiplies the source
+    /// texture — this is what turns a grey glow texture (`mx_lightglow`) into an
+    /// orange fire, or gives a decal its colour/alpha. `[1.0; 4]` for a
+    /// `BSLightingShaderProperty` and when the effect layout can't be decoded.
+    pub base_color: [f32; 4],
+    /// `BSEffectShaderProperty` **Base Color Scale** — a brightness multiplier for
+    /// the RGB of [`Self::base_color`] (fire/glow intensity). `1.0` default.
+    pub base_color_scale: f32,
 }
 
 /// `BSShaderTextureSet` — list of texture paths referenced by a shader block.
