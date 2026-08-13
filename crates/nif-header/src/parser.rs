@@ -336,6 +336,12 @@ pub(crate) fn parse_block(
     if type_name == "NiTriStripsData" {
         return parse_ni_tri_strips_data(type_name, raw).map(NifBlock::Shape);
     }
+    // Particle systems (fire/sparks/dust). We don't decode particle geometry or
+    // the flipbook animation; parse only the placement transform + shader ref so a
+    // consumer can render a static billboard from the shader's Source Texture.
+    if matches!(type_name, "NiParticleSystem" | "BSStripParticleSystem") {
+        return parse_particle_system(type_name, raw, strings).map(NifBlock::Shape);
+    }
     if is_shape_type(type_name) {
         return parse_shape(type_name, raw, strings, bs_version).map(NifBlock::Shape);
     }
@@ -420,6 +426,47 @@ fn parse_node(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifNode
         rotation,
         scale,
         children,
+    })
+}
+
+/// Parse a `NiParticleSystem` / `BSStripParticleSystem` far enough to recover its
+/// placement transform and its shader-property ref (the flame/effect texture),
+/// leaving the geometry EMPTY. In SSE these inherit the BSGeometry-style header —
+/// the same `NiObjectNET + NiAVObject + bounding sphere(16) + skin + shader + alpha`
+/// prefix `parse_shape` reads — so we reuse it and stop before the vertex data (the
+/// per-particle geometry + flipbook animation aren't decoded). A consumer renders a
+/// static billboard from the shader's Source Texture at `translation`.
+fn parse_particle_system(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifShapeBlock> {
+    let mut r = Br::new(raw);
+    let name = parse_niobject_net(&mut r, strings)?;
+    let (translation, rotation, scale) = parse_niavobject(&mut r)?;
+    let (mut skin_ref, mut shader_ref, mut alpha_ref) = (-1i32, -1i32, -1i32);
+    // Bounding sphere (16) + skin ref + shader ref + alpha ref, defensively.
+    if r.remaining() >= 16 + 12 {
+        r.advance(16)?;
+        skin_ref = r.read_i32_le()?;
+        shader_ref = r.read_i32_le()?;
+        alpha_ref = r.read_i32_le()?;
+    }
+    Ok(NifShapeBlock {
+        block_type: type_name.to_string(),
+        name,
+        translation,
+        rotation,
+        scale,
+        verts: Vec::new(),
+        normals: None,
+        tris: Vec::new(),
+        vertex_colors: None,
+        uvs: None,
+        tangents: None,
+        bitangents: None,
+        skin_ref,
+        shader_ref,
+        alpha_ref,
+        bone_weights: None,
+        bone_indices: None,
+        data_ref: -1,
     })
 }
 
@@ -1544,5 +1591,56 @@ mod effect_shader_tests {
         let sh = parse_effect_shader("BSEffectShaderProperty", &raw);
         assert_eq!(sh.base_color, [1.0, 1.0, 1.0, 1.0]);
         assert_eq!(sh.base_color_scale, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod particle_system_tests {
+    use super::parse_particle_system;
+
+    /// Build a minimal SSE `NiParticleSystem` body: NiObjectNET (name, 0 extra,
+    /// controller) + NiAVObject (flags, translation, rotation, scale, collision) +
+    /// bounding sphere + skin/shader/alpha refs.
+    fn build_ps(translation: [f32; 3], scale: f32, shader_ref: i32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Name ref
+        b.extend_from_slice(&0u32.to_le_bytes()); // Num Extra Data List = 0
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Controller ref
+        b.extend_from_slice(&14u32.to_le_bytes()); // NiAVObject flags
+        for c in translation {
+            b.extend_from_slice(&c.to_le_bytes()); // Translation
+        }
+        for c in [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] {
+            b.extend_from_slice(&c.to_le_bytes()); // Rotation (identity Mat3)
+        }
+        b.extend_from_slice(&scale.to_le_bytes()); // Scale
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Collision ref
+        b.extend_from_slice(&[0u8; 16]); // Bounding sphere (center + radius)
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Skin ref
+        b.extend_from_slice(&shader_ref.to_le_bytes()); // Shader property ref
+        b.extend_from_slice(&8i32.to_le_bytes()); // Alpha property ref
+        b
+    }
+
+    #[test]
+    fn recovers_transform_and_shader_ref() {
+        let raw = build_ps([10.0, 20.0, 30.0], 1.5, 7);
+        let s = parse_particle_system("NiParticleSystem", &raw, &[]).unwrap();
+        assert_eq!(s.translation, [10.0, 20.0, 30.0]);
+        assert_eq!(s.scale, 1.5);
+        assert_eq!(s.shader_ref, 7);
+        assert!(s.verts.is_empty()); // no particle geometry is decoded
+        assert!(s.tris.is_empty());
+    }
+
+    #[test]
+    fn body_without_refs_leaves_them_unset() {
+        // A body with a full NiObjectNET+NiAVObject header but no bounding sphere /
+        // refs (12 + 60 = 72 bytes) parses the transform but leaves refs at -1.
+        let mut raw = build_ps([1.0, 2.0, 3.0], 1.0, 5);
+        raw.truncate(72);
+        let s = parse_particle_system("NiParticleSystem", &raw, &[]).unwrap();
+        assert_eq!(s.translation, [1.0, 2.0, 3.0]);
+        assert_eq!(s.shader_ref, -1);
     }
 }
