@@ -121,6 +121,11 @@ pub struct NifShapeBlock {
     pub bone_weights: Option<Vec<[f32; 4]>>,
     /// Per-vertex bone indices (four per vertex) for skinned shapes.
     pub bone_indices: Option<Vec<[u8; 4]>>,
+    /// Block index of the geometry-data block (`NiTriShapeData`) for the OLD
+    /// `NiTriShape`/`NiTriStrips` family, whose geometry lives in a separate
+    /// referenced block rather than inline. `-1` for `BSTriShape` (inline geom).
+    /// Resolved into `verts`/`tris`/… by `NifFile::resolve_tri_shape_data`.
+    pub data_ref: i32,
 }
 
 /// `BSLightingShaderProperty` — material / shader information for a shape.

@@ -271,8 +271,50 @@ impl NifFile {
             block_type_indices: header.block_type_indices,
             block_sizes: header.block_sizes,
         };
+        nif.resolve_tri_shape_data();
         nif.resolve_skinned_shapes();
         Ok(nif)
+    }
+
+    /// Stitch OLD `NiTriShape` geometry into place: for each `NiTriShape` (whose
+    /// geometry lives in a separate `NiTriShapeData` block referenced by
+    /// `data_ref`), copy the data block's verts/normals/uvs/colours/triangles
+    /// into the shape so downstream consumers see inline geometry exactly like a
+    /// `BSTriShape`. Without this these shapes render EMPTY (LE-ported mod meshes
+    /// + many vanilla SSE clutter: potions, bottles, doors).
+    fn resolve_tri_shape_data(&mut self) {
+        // Gather (shape_idx, data_idx) pairs first to avoid overlapping borrows.
+        let mut plan: Vec<(usize, usize)> = Vec::new();
+        for (i, block) in self.blocks.iter().enumerate() {
+            if let NifBlock::Shape(s) = block
+                && s.verts.is_empty()
+                && s.data_ref >= 0
+            {
+                plan.push((i, s.data_ref as usize));
+            }
+        }
+        for (shape_idx, data_idx) in plan {
+            // Pull the geometry out of the data block (clone; it stays in place
+            // as an unreferenced holder — never walked, since it is not a node
+            // child).
+            let geom = match self.blocks.get(data_idx) {
+                Some(NifBlock::Shape(d)) => (
+                    d.verts.clone(),
+                    d.normals.clone(),
+                    d.tris.clone(),
+                    d.uvs.clone(),
+                    d.vertex_colors.clone(),
+                ),
+                _ => continue,
+            };
+            if let Some(NifBlock::Shape(s)) = self.blocks.get_mut(shape_idx) {
+                s.verts = geom.0;
+                s.normals = geom.1;
+                s.tris = geom.2;
+                s.uvs = geom.3;
+                s.vertex_colors = geom.4;
+            }
+        }
     }
 
     /// Walk skinned shapes and copy missing geometry from the referenced

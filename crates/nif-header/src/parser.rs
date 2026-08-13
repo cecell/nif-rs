@@ -322,6 +322,15 @@ pub(crate) fn parse_block(
     if is_node_type(type_name) {
         return parse_node(type_name, raw, strings).map(NifBlock::Node);
     }
+    // OLD/LE geometry family: NiTriShape references its geometry in a separate
+    // NiTriShapeData block (unlike BSTriShape's inline geometry). Parse the shape
+    // header + the data block; `resolve_tri_shape_data` stitches them together.
+    if type_name == "NiTriShape" {
+        return parse_ni_tri_shape(type_name, raw, strings).map(NifBlock::Shape);
+    }
+    if type_name == "NiTriShapeData" {
+        return parse_ni_tri_shape_data(type_name, raw).map(NifBlock::Shape);
+    }
     if is_shape_type(type_name) {
         return parse_shape(type_name, raw, strings, bs_version).map(NifBlock::Shape);
     }
@@ -608,6 +617,151 @@ fn parse_shape(
         } else {
             Some(bone_indices_list)
         },
+        data_ref: -1,
+    })
+}
+
+/// Parse the OLD `NiTriShape` (SSE `NiTriBasedGeom`) header. Unlike `BSTriShape`,
+/// its geometry lives in a separate `NiTriShapeData` block; here we read only the
+/// NiGeometry references (data / skin / shader / alpha), skipping the inline
+/// `MaterialData`. `NifFile::resolve_tri_shape_data` later copies the geometry
+/// across. Layout verified against nif.xml (NiGeometry, BS_GTE_SSE / 20.2.0.7).
+fn parse_ni_tri_shape(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifShapeBlock> {
+    let mut r = Br::new(raw);
+    let name = parse_niobject_net(&mut r, strings)?;
+    let (translation, rotation, scale) = parse_niavobject(&mut r)?;
+
+    // NiGeometry (SSE, non-particle): Data ref, Skin Instance ref, MaterialData,
+    // Shader Property ref, Alpha Property ref.
+    let data_ref = r.read_i32_le()?;
+    let skin_ref = r.read_i32_le()?;
+    // MaterialData: num_materials (u32), name refs (i32×n), extra data (i32×n),
+    // active material (i32), material-needs-update (bool, u8; since 20.2.0.7).
+    let num_materials = r.read_u32_le()? as usize;
+    r.advance(num_materials * 4)?; // material name string refs
+    r.advance(num_materials * 4)?; // material extra-data ints
+    r.advance(4)?; // active material (i32)
+    r.advance(1)?; // material needs update (bool)
+    let shader_ref = r.read_i32_le()?;
+    let alpha_ref = r.read_i32_le()?;
+
+    Ok(NifShapeBlock {
+        block_type: type_name.to_string(),
+        name,
+        translation,
+        rotation,
+        scale,
+        verts: Vec::new(),
+        normals: None,
+        tris: Vec::new(),
+        vertex_colors: None,
+        uvs: None,
+        tangents: None,
+        bitangents: None,
+        skin_ref,
+        shader_ref,
+        alpha_ref,
+        bone_weights: None,
+        bone_indices: None,
+        data_ref,
+    })
+}
+
+/// Parse a `NiTriShapeData` geometry block (SSE / 20.2.0.7). Returns a bare
+/// [`NifShapeBlock`] carrying only geometry (identity transform, no refs) — a
+/// data holder that `resolve_tri_shape_data` copies into the referencing
+/// `NiTriShape`. Layout per nif.xml (NiGeometryData -> NiTriBasedGeomData ->
+/// NiTriShapeData, Bethesda stream 100).
+fn parse_ni_tri_shape_data(type_name: &str, raw: &[u8]) -> Result<NifShapeBlock> {
+    let mut r = Br::new(raw);
+    r.advance(4)?; // Group ID (int, since 10.1.0.114)
+    let num_verts = r.read_u16_le()? as usize;
+    r.advance(1)?; // Keep Flags
+    r.advance(1)?; // Compress Flags
+    let has_verts = r.read_u8()? != 0;
+    let mut verts: Vec<Vec3> = Vec::new();
+    if has_verts {
+        for _ in 0..num_verts {
+            verts.push(r.read_vec3()?);
+        }
+    }
+    // Bethesda stream 100 uses BS Data Flags (u16): bit 0 = has-UV, bit 12
+    // (0x1000) = has tangents/bitangents.
+    let bs_data_flags = r.read_u16_le()?;
+    let has_uv = bs_data_flags & 0x0001 != 0;
+    let has_tangents = bs_data_flags & 0x1000 != 0;
+    r.advance(4)?; // Material CRC (uint, BS_GT_FO3)
+    let has_normals = r.read_u8()? != 0;
+    let mut normals: Vec<Vec3> = Vec::new();
+    if has_normals {
+        for _ in 0..num_verts {
+            normals.push(r.read_vec3()?);
+        }
+        if has_tangents {
+            r.advance(num_verts * 12)?; // Tangents (Vector3)
+            r.advance(num_verts * 12)?; // Bitangents (Vector3)
+        }
+    }
+    r.advance(16)?; // Bounding Sphere (center Vector3 + radius float)
+    let has_colors = r.read_u8()? != 0;
+    let mut vertex_colors: Vec<Rgba> = Vec::new();
+    if has_colors {
+        for _ in 0..num_verts {
+            vertex_colors.push([
+                r.read_f32_le()?,
+                r.read_f32_le()?,
+                r.read_f32_le()?,
+                r.read_f32_le()?,
+            ]);
+        }
+    }
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    if has_uv {
+        for _ in 0..num_verts {
+            uvs.push([r.read_f32_le()?, r.read_f32_le()?]);
+        }
+    }
+    r.advance(2)?; // Consistency Flags (u16)
+    r.advance(4)?; // Additional Data ref (since 20.0.0.4)
+    // NiTriBasedGeomData: Num Triangles (u16). NiTriShapeData: Num Triangle
+    // Points (u32), Has Triangles (bool), Triangles (3×u16 each).
+    let num_tris = r.read_u16_le()? as usize;
+    r.advance(4)?; // Num Triangle Points (uint)
+    let has_tris = r.read_u8()? != 0;
+    let mut tris: Vec<[u16; 3]> = Vec::new();
+    if has_tris {
+        for _ in 0..num_tris {
+            tris.push([r.read_u16_le()?, r.read_u16_le()?, r.read_u16_le()?]);
+        }
+    }
+
+    Ok(NifShapeBlock {
+        block_type: type_name.to_string(),
+        name: String::new(),
+        translation: [0.0, 0.0, 0.0],
+        rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        scale: 1.0,
+        verts,
+        normals: if normals.is_empty() {
+            None
+        } else {
+            Some(normals)
+        },
+        tris,
+        vertex_colors: if vertex_colors.is_empty() {
+            None
+        } else {
+            Some(vertex_colors)
+        },
+        uvs: if uvs.is_empty() { None } else { Some(uvs) },
+        tangents: None,
+        bitangents: None,
+        skin_ref: -1,
+        shader_ref: -1,
+        alpha_ref: -1,
+        bone_weights: None,
+        bone_indices: None,
+        data_ref: -1,
     })
 }
 
