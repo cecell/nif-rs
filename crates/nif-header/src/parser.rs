@@ -325,11 +325,16 @@ pub(crate) fn parse_block(
     // OLD/LE geometry family: NiTriShape references its geometry in a separate
     // NiTriShapeData block (unlike BSTriShape's inline geometry). Parse the shape
     // header + the data block; `resolve_tri_shape_data` stitches them together.
-    if type_name == "NiTriShape" {
+    if type_name == "NiTriShape" || type_name == "NiTriStrips" {
+        // Both share the NiTriBasedGeom (NiGeometry) header; they differ only in
+        // the topology of their referenced data block (triangle list vs strips).
         return parse_ni_tri_shape(type_name, raw, strings).map(NifBlock::Shape);
     }
     if type_name == "NiTriShapeData" {
         return parse_ni_tri_shape_data(type_name, raw).map(NifBlock::Shape);
+    }
+    if type_name == "NiTriStripsData" {
+        return parse_ni_tri_strips_data(type_name, raw).map(NifBlock::Shape);
     }
     if is_shape_type(type_name) {
         return parse_shape(type_name, raw, strings, bs_version).map(NifBlock::Shape);
@@ -667,13 +672,21 @@ fn parse_ni_tri_shape(type_name: &str, raw: &[u8], strings: &[String]) -> Result
     })
 }
 
-/// Parse a `NiTriShapeData` geometry block (SSE / 20.2.0.7). Returns a bare
-/// [`NifShapeBlock`] carrying only geometry (identity transform, no refs) — a
-/// data holder that `resolve_tri_shape_data` copies into the referencing
-/// `NiTriShape`. Layout per nif.xml (NiGeometryData -> NiTriBasedGeomData ->
-/// NiTriShapeData, Bethesda stream 100).
-fn parse_ni_tri_shape_data(type_name: &str, raw: &[u8]) -> Result<NifShapeBlock> {
-    let mut r = Br::new(raw);
+/// Geometry read from a `NiGeometryData` common prefix (shared by
+/// `NiTriShapeData` and `NiTriStripsData`).
+struct GeomData {
+    verts: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    uvs: Vec<[f32; 2]>,
+    colors: Vec<Rgba>,
+    num_tris: usize,
+}
+
+/// Read the `NiGeometryData` -> `NiTriBasedGeomData` common prefix (SSE /
+/// 20.2.0.7, Bethesda stream 100): Group ID, verts, BS data flags, normals
+/// (+ tangents/bitangents), bounding sphere, colours, UVs, then `Num Triangles`.
+/// Leaves the reader positioned at the concrete data tail (triangles or strips).
+fn read_ni_geometry_data(r: &mut Br<'_>) -> Result<GeomData> {
     r.advance(4)?; // Group ID (int, since 10.1.0.114)
     let num_verts = r.read_u16_le()? as usize;
     r.advance(1)?; // Keep Flags
@@ -704,10 +717,10 @@ fn parse_ni_tri_shape_data(type_name: &str, raw: &[u8]) -> Result<NifShapeBlock>
     }
     r.advance(16)?; // Bounding Sphere (center Vector3 + radius float)
     let has_colors = r.read_u8()? != 0;
-    let mut vertex_colors: Vec<Rgba> = Vec::new();
+    let mut colors: Vec<Rgba> = Vec::new();
     if has_colors {
         for _ in 0..num_verts {
-            vertex_colors.push([
+            colors.push([
                 r.read_f32_le()?,
                 r.read_f32_le()?,
                 r.read_f32_le()?,
@@ -723,37 +736,38 @@ fn parse_ni_tri_shape_data(type_name: &str, raw: &[u8]) -> Result<NifShapeBlock>
     }
     r.advance(2)?; // Consistency Flags (u16)
     r.advance(4)?; // Additional Data ref (since 20.0.0.4)
-    // NiTriBasedGeomData: Num Triangles (u16). NiTriShapeData: Num Triangle
-    // Points (u32), Has Triangles (bool), Triangles (3×u16 each).
-    let num_tris = r.read_u16_le()? as usize;
-    r.advance(4)?; // Num Triangle Points (uint)
-    let has_tris = r.read_u8()? != 0;
-    let mut tris: Vec<[u16; 3]> = Vec::new();
-    if has_tris {
-        for _ in 0..num_tris {
-            tris.push([r.read_u16_le()?, r.read_u16_le()?, r.read_u16_le()?]);
-        }
-    }
+    let num_tris = r.read_u16_le()? as usize; // NiTriBasedGeomData: Num Triangles
+    Ok(GeomData {
+        verts,
+        normals,
+        uvs,
+        colors,
+        num_tris,
+    })
+}
 
-    Ok(NifShapeBlock {
+/// Build a bare geometry-holder [`NifShapeBlock`] (identity transform, no refs)
+/// that `resolve_tri_shape_data` copies into the referencing shape.
+fn bare_geom_shape(type_name: &str, g: GeomData, tris: Vec<[u16; 3]>) -> NifShapeBlock {
+    NifShapeBlock {
         block_type: type_name.to_string(),
         name: String::new(),
         translation: [0.0, 0.0, 0.0],
         rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
         scale: 1.0,
-        verts,
-        normals: if normals.is_empty() {
+        verts: g.verts,
+        normals: if g.normals.is_empty() {
             None
         } else {
-            Some(normals)
+            Some(g.normals)
         },
         tris,
-        vertex_colors: if vertex_colors.is_empty() {
+        vertex_colors: if g.colors.is_empty() {
             None
         } else {
-            Some(vertex_colors)
+            Some(g.colors)
         },
-        uvs: if uvs.is_empty() { None } else { Some(uvs) },
+        uvs: if g.uvs.is_empty() { None } else { Some(g.uvs) },
         tangents: None,
         bitangents: None,
         skin_ref: -1,
@@ -762,7 +776,68 @@ fn parse_ni_tri_shape_data(type_name: &str, raw: &[u8]) -> Result<NifShapeBlock>
         bone_weights: None,
         bone_indices: None,
         data_ref: -1,
-    })
+    }
+}
+
+/// Parse a `NiTriShapeData` geometry block (indexed triangle list). Layout per
+/// nif.xml (NiGeometryData -> NiTriBasedGeomData -> NiTriShapeData, stream 100).
+fn parse_ni_tri_shape_data(type_name: &str, raw: &[u8]) -> Result<NifShapeBlock> {
+    let mut r = Br::new(raw);
+    let g = read_ni_geometry_data(&mut r)?;
+    // NiTriShapeData: Num Triangle Points (u32), Has Triangles (bool),
+    // Triangles (3×u16 each).
+    r.advance(4)?; // Num Triangle Points (uint)
+    let has_tris = r.read_u8()? != 0;
+    let mut tris: Vec<[u16; 3]> = Vec::new();
+    if has_tris {
+        for _ in 0..g.num_tris {
+            tris.push([r.read_u16_le()?, r.read_u16_le()?, r.read_u16_le()?]);
+        }
+    }
+    Ok(bare_geom_shape(type_name, g, tris))
+}
+
+/// Parse a `NiTriStripsData` geometry block (triangle strips) and unpack the
+/// strips into an indexed triangle list. Layout per nif.xml (NiTriBasedGeomData
+/// -> NiTriStripsData: Num Strips, Strip Lengths, Has Points, Points).
+fn parse_ni_tri_strips_data(type_name: &str, raw: &[u8]) -> Result<NifShapeBlock> {
+    let mut r = Br::new(raw);
+    let g = read_ni_geometry_data(&mut r)?;
+    let num_strips = r.read_u16_le()? as usize;
+    let mut strip_lengths: Vec<usize> = Vec::with_capacity(num_strips);
+    for _ in 0..num_strips {
+        strip_lengths.push(r.read_u16_le()? as usize);
+    }
+    let has_points = r.read_u8()? != 0;
+    let mut tris: Vec<[u16; 3]> = Vec::new();
+    if has_points {
+        for &len in &strip_lengths {
+            let mut strip: Vec<u16> = Vec::with_capacity(len);
+            for _ in 0..len {
+                strip.push(r.read_u16_le()?);
+            }
+            strip_to_tris(&strip, &mut tris);
+        }
+    }
+    Ok(bare_geom_shape(type_name, g, tris))
+}
+
+/// Unpack one triangle strip into triangles, appending to `tris`. Each window of
+/// three consecutive indices is a triangle; the winding flips every step; and
+/// degenerate (repeated-index) triangles — used as zero-area stitches to join
+/// strips — are dropped.
+fn strip_to_tris(strip: &[u16], tris: &mut Vec<[u16; 3]>) {
+    for i in 0..strip.len().saturating_sub(2) {
+        let (a, b, c) = (strip[i], strip[i + 1], strip[i + 2]);
+        if a == b || b == c || a == c {
+            continue;
+        }
+        if i % 2 == 0 {
+            tris.push([a, b, c]);
+        } else {
+            tris.push([a, c, b]);
+        }
+    }
 }
 
 fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifShaderBlock> {
@@ -1257,4 +1332,33 @@ pub(crate) fn read_block_bodies_from_cursor(
     header: &Header,
 ) -> Result<Vec<Vec<u8>>> {
     read_block_bodies(c, header)
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::strip_to_tris;
+
+    #[test]
+    fn unpacks_a_simple_strip() {
+        // Strip 0-1-2-3-4 -> 3 triangles with alternating winding.
+        let mut tris = Vec::new();
+        strip_to_tris(&[0, 1, 2, 3, 4], &mut tris);
+        assert_eq!(tris, vec![[0, 1, 2], [1, 3, 2], [2, 3, 4]]);
+    }
+
+    #[test]
+    fn drops_degenerate_stitch_triangles() {
+        // A repeated index (…2,2…) stitches two strips with zero-area triangles.
+        let mut tris = Vec::new();
+        strip_to_tris(&[0, 1, 2, 2, 3, 4], &mut tris);
+        // Windows (1,2,2) and (2,2,3) are degenerate and dropped.
+        assert_eq!(tris, vec![[0, 1, 2], [2, 4, 3]]);
+    }
+
+    #[test]
+    fn short_strip_yields_nothing() {
+        let mut tris = Vec::new();
+        strip_to_tris(&[0, 1], &mut tris);
+        assert!(tris.is_empty());
+    }
 }
