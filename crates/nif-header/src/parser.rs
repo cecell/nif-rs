@@ -1063,7 +1063,13 @@ fn parse_effect_shader(type_name: &str, raw: &[u8]) -> NifShaderBlock {
         block.source_texture = dec.source_texture;
         block.base_color = dec.base_color;
         block.base_color_scale = dec.base_color_scale;
-        block.falloff = Some(dec.falloff);
+        // Keep falloff only when finite; a non-finite value becomes `None`
+        // (the renderer's no-fade sentinel) without discarding the rest.
+        block.falloff = dec
+            .falloff
+            .iter()
+            .all(|f| f.is_finite())
+            .then_some(dec.falloff);
     } else {
         block.source_texture = scan_source_texture(raw);
     }
@@ -1112,13 +1118,18 @@ fn decode_effect_sse(raw: &[u8]) -> Option<EffectSse> {
         r.read_f32_le().ok()?,
     ];
     let base_color_scale = r.read_f32_le().ok()?;
+    // NOTE: falloff finiteness is deliberately NOT part of this `sane` gate.
+    // The gate decides decode-vs-heuristic-fallback for the whole block; a
+    // non-finite falloff must not cost us the (independently valid) base_color /
+    // source_texture. Falloff is sanitized separately at the block assignment
+    // (a non-finite falloff there becomes `None` → the renderer's no-fade
+    // sentinel), so bad falloff bytes degrade only the fade, never the decode.
     let sane = base_color
         .iter()
         .all(|c| c.is_finite() && (-0.001..=64.0).contains(c))
         && base_color_scale.is_finite()
         && (0.0..=360.0).contains(&base_color_scale)
-        && uv_scale.iter().all(|s| s.is_finite())
-        && falloff.iter().all(|f| f.is_finite());
+        && uv_scale.iter().all(|s| s.is_finite());
     if !sane {
         return None;
     }
