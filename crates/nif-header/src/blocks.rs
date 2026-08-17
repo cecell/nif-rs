@@ -176,6 +176,15 @@ pub struct NifShaderBlock {
     /// `BSEffectShaderProperty` **Base Color Scale** — a brightness multiplier for
     /// the RGB of [`Self::base_color`] (fire/glow intensity). `1.0` default.
     pub base_color_scale: f32,
+    /// `BSEffectShaderProperty` **view-angle falloff**: `[falloff_start_angle,
+    /// falloff_stop_angle, falloff_start_opacity, falloff_stop_opacity]`. The
+    /// angles are DOT-PRODUCT thresholds (cosines) between the surface normal
+    /// and the view direction, not degrees — `start_angle` near `1.0` (facing
+    /// the camera) and `stop_angle` near `0.0` (grazing/edge-on) is typical for
+    /// window light-shaft / god-ray meshes, softening their hard silhouette.
+    /// `None` for `BSLightingShaderProperty` and when the effect layout can't be
+    /// decoded.
+    pub falloff: Option<[f32; 4]>,
 }
 
 /// `BSShaderTextureSet` — list of texture paths referenced by a shader block.

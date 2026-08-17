@@ -994,6 +994,7 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
         source_texture: None,
         base_color: [1.0, 1.0, 1.0, 1.0],
         base_color_scale: 1.0,
+        falloff: None,
     })
 }
 
@@ -1006,6 +1007,7 @@ struct EffectSse {
     source_texture: Option<String>,
     base_color: [f32; 4],
     base_color_scale: f32,
+    falloff: [f32; 4],
 }
 
 /// Parse a `BSEffectShaderProperty`. Recovers the inline **Source Texture** path
@@ -1036,6 +1038,7 @@ fn parse_effect_shader(type_name: &str, raw: &[u8]) -> NifShaderBlock {
         source_texture: None,
         base_color: [1.0, 1.0, 1.0, 1.0],
         base_color_scale: 1.0,
+        falloff: None,
     };
     // Diagnostic: NIF_DUMP_SHADER=effect prints the raw body + the decode result
     // so the SSE field offsets can be verified against a real mesh.
@@ -1060,6 +1063,7 @@ fn parse_effect_shader(type_name: &str, raw: &[u8]) -> NifShaderBlock {
         block.source_texture = dec.source_texture;
         block.base_color = dec.base_color;
         block.base_color_scale = dec.base_color_scale;
+        block.falloff = Some(dec.falloff);
     } else {
         block.source_texture = scan_source_texture(raw);
     }
@@ -1092,7 +1096,15 @@ fn decode_effect_sse(raw: &[u8]) -> Option<EffectSse> {
     let uv_scale = [r.read_f32_le().ok()?, r.read_f32_le().ok()?];
     let source_texture = read_effect_sized_string(&mut r)?;
     r.advance(4).ok()?; // texture clamp mode + lighting influence + env-map min LOD + unused
-    r.advance(16).ok()?; // falloff start/stop angle + start/stop opacity
+    // Falloff start/stop angle + start/stop opacity. The angles are DOT-PRODUCT
+    // thresholds (cosines), not degrees — used directly by the renderer to fade
+    // window light-shaft / god-ray meshes at grazing view angles.
+    let falloff = [
+        r.read_f32_le().ok()?, // falloff_start_angle
+        r.read_f32_le().ok()?, // falloff_stop_angle
+        r.read_f32_le().ok()?, // falloff_start_opacity
+        r.read_f32_le().ok()?, // falloff_stop_opacity
+    ];
     let base_color = [
         r.read_f32_le().ok()?,
         r.read_f32_le().ok()?,
@@ -1105,7 +1117,8 @@ fn decode_effect_sse(raw: &[u8]) -> Option<EffectSse> {
         .all(|c| c.is_finite() && (-0.001..=64.0).contains(c))
         && base_color_scale.is_finite()
         && (0.0..=360.0).contains(&base_color_scale)
-        && uv_scale.iter().all(|s| s.is_finite());
+        && uv_scale.iter().all(|s| s.is_finite())
+        && falloff.iter().all(|f| f.is_finite());
     if !sane {
         return None;
     }
@@ -1117,6 +1130,7 @@ fn decode_effect_sse(raw: &[u8]) -> Option<EffectSse> {
         source_texture,
         base_color,
         base_color_scale,
+        falloff,
     })
 }
 
@@ -1557,8 +1571,8 @@ mod effect_shader_tests {
         b.extend_from_slice(&(src.len() as u32).to_le_bytes()); // Source Texture len
         b.extend_from_slice(src.as_bytes()); // Source Texture bytes
         b.extend_from_slice(&[3, 255, 0, 0]); // 4 control bytes
-        for _ in 0..4 {
-            b.extend_from_slice(&1.0f32.to_le_bytes()); // 4 falloff floats
+        for f in [1.0f32, 0.25, 0.9, 0.1] {
+            b.extend_from_slice(&f.to_le_bytes()); // 4 falloff floats
         }
         for c in base_color {
             b.extend_from_slice(&c.to_le_bytes()); // Base Color (Color4)
@@ -1581,6 +1595,7 @@ mod effect_shader_tests {
         );
         assert_eq!(sh.base_color, [1.0, 0.45, 0.1, 1.0]);
         assert_eq!(sh.base_color_scale, 2.5);
+        assert_eq!(sh.falloff, Some([1.0, 0.25, 0.9, 0.1]));
     }
 
     #[test]
@@ -1591,6 +1606,7 @@ mod effect_shader_tests {
         let sh = parse_effect_shader("BSEffectShaderProperty", &raw);
         assert_eq!(sh.base_color, [1.0, 1.0, 1.0, 1.0]);
         assert_eq!(sh.base_color_scale, 1.0);
+        assert_eq!(sh.falloff, None);
     }
 }
 
