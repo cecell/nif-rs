@@ -121,6 +121,11 @@ pub struct NifShapeBlock {
     pub bone_weights: Option<Vec<[f32; 4]>>,
     /// Per-vertex bone indices (four per vertex) for skinned shapes.
     pub bone_indices: Option<Vec<[u8; 4]>>,
+    /// Block index of the geometry-data block (`NiTriShapeData`) for the OLD
+    /// `NiTriShape`/`NiTriStrips` family, whose geometry lives in a separate
+    /// referenced block rather than inline. `-1` for `BSTriShape` (inline geom).
+    /// Resolved into `verts`/`tris`/… by `NifFile::resolve_tri_shape_data`.
+    pub data_ref: i32,
 }
 
 /// `BSLightingShaderProperty` — material / shader information for a shape.
@@ -130,7 +135,11 @@ pub struct NifShaderBlock {
     pub block_type: String,
     /// Resolved name string.
     pub name: String,
-    /// Shader sub-type enum value.
+    /// Skyrim shader sub-type (`BSLightingShaderType`): 0 = Default, 1 =
+    /// Environment Map, 5 = Eye Environment Map, … ⚠ NOT reliably decoded for
+    /// SSE `BSLightingShaderProperty` (the on-disk field is not at a fixed
+    /// post-header offset); currently left 0. Env-mapping is instead gated on the
+    /// SLSF1 Environment_Mapping flag (`shader_flags_1 & 0x80`).
     pub shader_type: u32,
     /// Block index of a `BSShaderTextureSet`, or `-1`.
     pub texture_set_ref: i32,
@@ -152,6 +161,30 @@ pub struct NifShaderBlock {
     pub specular_strength: f32,
     /// Specular colour tint (R, G, B).
     pub specular_color: Vec3,
+    /// Environment Map Scale (`envReflection` in NifSkope) — strength of the
+    /// cubemap reflection. The trailing float of a `BSLightingShaderProperty`
+    /// body when Environment_Mapping is active; defaults to 1.0 when absent.
+    pub env_map_scale: f32,
+    /// `BSEffectShaderProperty` inline **Source Texture** path (the effect/decal
+    /// texture, e.g. candle smoke). `None` for `BSLightingShaderProperty`.
+    pub source_texture: Option<String>,
+    /// `BSEffectShaderProperty` **Base Color** (RGBA tint). Multiplies the source
+    /// texture — this is what turns a grey glow texture (`mx_lightglow`) into an
+    /// orange fire, or gives a decal its colour/alpha. `[1.0; 4]` for a
+    /// `BSLightingShaderProperty` and when the effect layout can't be decoded.
+    pub base_color: [f32; 4],
+    /// `BSEffectShaderProperty` **Base Color Scale** — a brightness multiplier for
+    /// the RGB of [`Self::base_color`] (fire/glow intensity). `1.0` default.
+    pub base_color_scale: f32,
+    /// `BSEffectShaderProperty` **view-angle falloff**: `[falloff_start_angle,
+    /// falloff_stop_angle, falloff_start_opacity, falloff_stop_opacity]`. The
+    /// angles are DOT-PRODUCT thresholds (cosines) between the surface normal
+    /// and the view direction, not degrees — `start_angle` near `1.0` (facing
+    /// the camera) and `stop_angle` near `0.0` (grazing/edge-on) is typical for
+    /// window light-shaft / god-ray meshes, softening their hard silhouette.
+    /// `None` for `BSLightingShaderProperty` and when the effect layout can't be
+    /// decoded.
+    pub falloff: Option<[f32; 4]>,
 }
 
 /// `BSShaderTextureSet` — list of texture paths referenced by a shader block.

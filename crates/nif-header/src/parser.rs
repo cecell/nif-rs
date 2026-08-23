@@ -322,14 +322,35 @@ pub(crate) fn parse_block(
     if is_node_type(type_name) {
         return parse_node(type_name, raw, strings).map(NifBlock::Node);
     }
+    // OLD/LE geometry family: NiTriShape references its geometry in a separate
+    // NiTriShapeData block (unlike BSTriShape's inline geometry). Parse the shape
+    // header + the data block; `resolve_tri_shape_data` stitches them together.
+    if type_name == "NiTriShape" || type_name == "NiTriStrips" {
+        // Both share the NiTriBasedGeom (NiGeometry) header; they differ only in
+        // the topology of their referenced data block (triangle list vs strips).
+        return parse_ni_tri_shape(type_name, raw, strings).map(NifBlock::Shape);
+    }
+    if type_name == "NiTriShapeData" {
+        return parse_ni_tri_shape_data(type_name, raw).map(NifBlock::Shape);
+    }
+    if type_name == "NiTriStripsData" {
+        return parse_ni_tri_strips_data(type_name, raw).map(NifBlock::Shape);
+    }
+    // Particle systems (fire/sparks/dust). We don't decode particle geometry or
+    // the flipbook animation; parse only the placement transform + shader ref so a
+    // consumer can render a static billboard from the shader's Source Texture.
+    if matches!(type_name, "NiParticleSystem" | "BSStripParticleSystem") {
+        return parse_particle_system(type_name, raw, strings).map(NifBlock::Shape);
+    }
     if is_shape_type(type_name) {
         return parse_shape(type_name, raw, strings, bs_version).map(NifBlock::Shape);
     }
     if is_shader_type(type_name) {
-        // Only BSLightingShaderProperty decodes fully; everything else
-        // falls through to Other.
         if type_name == "BSLightingShaderProperty" {
             return parse_shader(type_name, raw, strings).map(NifBlock::Shader);
+        }
+        if type_name == "BSEffectShaderProperty" {
+            return Ok(NifBlock::Shader(parse_effect_shader(type_name, raw)));
         }
     }
     if type_name == "BSShaderTextureSet" {
@@ -360,6 +381,7 @@ fn is_node_type(t: &str) -> bool {
         t,
         "NiNode"
             | "BSFadeNode"
+            | "NiBillboardNode"
             | "BSLeafAnimNode"
             | "BSTreeNode"
             | "BSMultiBoundNode"
@@ -404,6 +426,47 @@ fn parse_node(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifNode
         rotation,
         scale,
         children,
+    })
+}
+
+/// Parse a `NiParticleSystem` / `BSStripParticleSystem` far enough to recover its
+/// placement transform and its shader-property ref (the flame/effect texture),
+/// leaving the geometry EMPTY. In SSE these inherit the BSGeometry-style header —
+/// the same `NiObjectNET + NiAVObject + bounding sphere(16) + skin + shader + alpha`
+/// prefix `parse_shape` reads — so we reuse it and stop before the vertex data (the
+/// per-particle geometry + flipbook animation aren't decoded). A consumer renders a
+/// static billboard from the shader's Source Texture at `translation`.
+fn parse_particle_system(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifShapeBlock> {
+    let mut r = Br::new(raw);
+    let name = parse_niobject_net(&mut r, strings)?;
+    let (translation, rotation, scale) = parse_niavobject(&mut r)?;
+    let (mut skin_ref, mut shader_ref, mut alpha_ref) = (-1i32, -1i32, -1i32);
+    // Bounding sphere (16) + skin ref + shader ref + alpha ref, defensively.
+    if r.remaining() >= 16 + 12 {
+        r.advance(16)?;
+        skin_ref = r.read_i32_le()?;
+        shader_ref = r.read_i32_le()?;
+        alpha_ref = r.read_i32_le()?;
+    }
+    Ok(NifShapeBlock {
+        block_type: type_name.to_string(),
+        name,
+        translation,
+        rotation,
+        scale,
+        verts: Vec::new(),
+        normals: None,
+        tris: Vec::new(),
+        vertex_colors: None,
+        uvs: None,
+        tangents: None,
+        bitangents: None,
+        skin_ref,
+        shader_ref,
+        alpha_ref,
+        bone_weights: None,
+        bone_indices: None,
+        data_ref: -1,
     })
 }
 
@@ -606,10 +669,248 @@ fn parse_shape(
         } else {
             Some(bone_indices_list)
         },
+        data_ref: -1,
     })
 }
 
+/// Parse the OLD `NiTriShape` (SSE `NiTriBasedGeom`) header. Unlike `BSTriShape`,
+/// its geometry lives in a separate `NiTriShapeData` block; here we read only the
+/// NiGeometry references (data / skin / shader / alpha), skipping the inline
+/// `MaterialData`. `NifFile::resolve_tri_shape_data` later copies the geometry
+/// across. Layout verified against nif.xml (NiGeometry, BS_GTE_SSE / 20.2.0.7).
+fn parse_ni_tri_shape(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifShapeBlock> {
+    let mut r = Br::new(raw);
+    let name = parse_niobject_net(&mut r, strings)?;
+    let (translation, rotation, scale) = parse_niavobject(&mut r)?;
+
+    // NiGeometry (SSE, non-particle): Data ref, Skin Instance ref, MaterialData,
+    // Shader Property ref, Alpha Property ref.
+    let data_ref = r.read_i32_le()?;
+    let skin_ref = r.read_i32_le()?;
+    // MaterialData: num_materials (u32), name refs (i32×n), extra data (i32×n),
+    // active material (i32), material-needs-update (bool, u8; since 20.2.0.7).
+    let num_materials = r.read_u32_le()? as usize;
+    r.advance(num_materials * 4)?; // material name string refs
+    r.advance(num_materials * 4)?; // material extra-data ints
+    r.advance(4)?; // active material (i32)
+    r.advance(1)?; // material needs update (bool)
+    let shader_ref = r.read_i32_le()?;
+    let alpha_ref = r.read_i32_le()?;
+
+    Ok(NifShapeBlock {
+        block_type: type_name.to_string(),
+        name,
+        translation,
+        rotation,
+        scale,
+        verts: Vec::new(),
+        normals: None,
+        tris: Vec::new(),
+        vertex_colors: None,
+        uvs: None,
+        tangents: None,
+        bitangents: None,
+        skin_ref,
+        shader_ref,
+        alpha_ref,
+        bone_weights: None,
+        bone_indices: None,
+        data_ref,
+    })
+}
+
+/// Geometry read from a `NiGeometryData` common prefix (shared by
+/// `NiTriShapeData` and `NiTriStripsData`).
+struct GeomData {
+    verts: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    uvs: Vec<[f32; 2]>,
+    colors: Vec<Rgba>,
+    num_tris: usize,
+}
+
+/// Read the `NiGeometryData` -> `NiTriBasedGeomData` common prefix (SSE /
+/// 20.2.0.7, Bethesda stream 100): Group ID, verts, BS data flags, normals
+/// (+ tangents/bitangents), bounding sphere, colours, UVs, then `Num Triangles`.
+/// Leaves the reader positioned at the concrete data tail (triangles or strips).
+fn read_ni_geometry_data(r: &mut Br<'_>) -> Result<GeomData> {
+    r.advance(4)?; // Group ID (int, since 10.1.0.114)
+    let num_verts = r.read_u16_le()? as usize;
+    r.advance(1)?; // Keep Flags
+    r.advance(1)?; // Compress Flags
+    let has_verts = r.read_u8()? != 0;
+    let mut verts: Vec<Vec3> = Vec::new();
+    if has_verts {
+        for _ in 0..num_verts {
+            verts.push(r.read_vec3()?);
+        }
+    }
+    // Bethesda stream 100 uses BS Data Flags (u16): bit 0 = has-UV, bit 12
+    // (0x1000) = has tangents/bitangents.
+    let bs_data_flags = r.read_u16_le()?;
+    let has_uv = bs_data_flags & 0x0001 != 0;
+    let has_tangents = bs_data_flags & 0x1000 != 0;
+    r.advance(4)?; // Material CRC (uint, BS_GT_FO3)
+    let has_normals = r.read_u8()? != 0;
+    let mut normals: Vec<Vec3> = Vec::new();
+    if has_normals {
+        for _ in 0..num_verts {
+            normals.push(r.read_vec3()?);
+        }
+        if has_tangents {
+            r.advance(num_verts * 12)?; // Tangents (Vector3)
+            r.advance(num_verts * 12)?; // Bitangents (Vector3)
+        }
+    }
+    r.advance(16)?; // Bounding Sphere (center Vector3 + radius float)
+    let has_colors = r.read_u8()? != 0;
+    let mut colors: Vec<Rgba> = Vec::new();
+    if has_colors {
+        for _ in 0..num_verts {
+            colors.push([
+                r.read_f32_le()?,
+                r.read_f32_le()?,
+                r.read_f32_le()?,
+                r.read_f32_le()?,
+            ]);
+        }
+    }
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    if has_uv {
+        for _ in 0..num_verts {
+            uvs.push([r.read_f32_le()?, r.read_f32_le()?]);
+        }
+    }
+    r.advance(2)?; // Consistency Flags (u16)
+    r.advance(4)?; // Additional Data ref (since 20.0.0.4)
+    let num_tris = r.read_u16_le()? as usize; // NiTriBasedGeomData: Num Triangles
+    Ok(GeomData {
+        verts,
+        normals,
+        uvs,
+        colors,
+        num_tris,
+    })
+}
+
+/// Build a bare geometry-holder [`NifShapeBlock`] (identity transform, no refs)
+/// that `resolve_tri_shape_data` copies into the referencing shape.
+fn bare_geom_shape(type_name: &str, g: GeomData, tris: Vec<[u16; 3]>) -> NifShapeBlock {
+    NifShapeBlock {
+        block_type: type_name.to_string(),
+        name: String::new(),
+        translation: [0.0, 0.0, 0.0],
+        rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        scale: 1.0,
+        verts: g.verts,
+        normals: if g.normals.is_empty() {
+            None
+        } else {
+            Some(g.normals)
+        },
+        tris,
+        vertex_colors: if g.colors.is_empty() {
+            None
+        } else {
+            Some(g.colors)
+        },
+        uvs: if g.uvs.is_empty() { None } else { Some(g.uvs) },
+        tangents: None,
+        bitangents: None,
+        skin_ref: -1,
+        shader_ref: -1,
+        alpha_ref: -1,
+        bone_weights: None,
+        bone_indices: None,
+        data_ref: -1,
+    }
+}
+
+/// Parse a `NiTriShapeData` geometry block (indexed triangle list). Layout per
+/// nif.xml (NiGeometryData -> NiTriBasedGeomData -> NiTriShapeData, stream 100).
+fn parse_ni_tri_shape_data(type_name: &str, raw: &[u8]) -> Result<NifShapeBlock> {
+    let mut r = Br::new(raw);
+    let g = read_ni_geometry_data(&mut r)?;
+    // NiTriShapeData: Num Triangle Points (u32), Has Triangles (bool),
+    // Triangles (3×u16 each).
+    r.advance(4)?; // Num Triangle Points (uint)
+    let has_tris = r.read_u8()? != 0;
+    let mut tris: Vec<[u16; 3]> = Vec::new();
+    if has_tris {
+        for _ in 0..g.num_tris {
+            tris.push([r.read_u16_le()?, r.read_u16_le()?, r.read_u16_le()?]);
+        }
+    }
+    Ok(bare_geom_shape(type_name, g, tris))
+}
+
+/// Parse a `NiTriStripsData` geometry block (triangle strips) and unpack the
+/// strips into an indexed triangle list. Layout per nif.xml (NiTriBasedGeomData
+/// -> NiTriStripsData: Num Strips, Strip Lengths, Has Points, Points).
+fn parse_ni_tri_strips_data(type_name: &str, raw: &[u8]) -> Result<NifShapeBlock> {
+    let mut r = Br::new(raw);
+    let g = read_ni_geometry_data(&mut r)?;
+    let num_strips = r.read_u16_le()? as usize;
+    let mut strip_lengths: Vec<usize> = Vec::with_capacity(num_strips);
+    for _ in 0..num_strips {
+        strip_lengths.push(r.read_u16_le()? as usize);
+    }
+    let has_points = r.read_u8()? != 0;
+    let mut tris: Vec<[u16; 3]> = Vec::new();
+    if has_points {
+        for &len in &strip_lengths {
+            let mut strip: Vec<u16> = Vec::with_capacity(len);
+            for _ in 0..len {
+                strip.push(r.read_u16_le()?);
+            }
+            strip_to_tris(&strip, &mut tris);
+        }
+    }
+    Ok(bare_geom_shape(type_name, g, tris))
+}
+
+/// Unpack one triangle strip into triangles, appending to `tris`. Each window of
+/// three consecutive indices is a triangle; the winding flips every step; and
+/// degenerate (repeated-index) triangles — used as zero-area stitches to join
+/// strips — are dropped.
+fn strip_to_tris(strip: &[u16], tris: &mut Vec<[u16; 3]>) {
+    for i in 0..strip.len().saturating_sub(2) {
+        let (a, b, c) = (strip[i], strip[i + 1], strip[i + 2]);
+        if a == b || b == c || a == c {
+            continue;
+        }
+        if i % 2 == 0 {
+            tris.push([a, b, c]);
+        } else {
+            tris.push([a, c, b]);
+        }
+    }
+}
+
 fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifShaderBlock> {
+    // Diagnostic: NIF_DUMP_SHADER=1 prints the raw BSLightingShaderProperty body
+    // as a float stream so the true SSE field layout (shader_type position,
+    // Environment Map Scale offset) can be located empirically.
+    if std::env::var("NIF_DUMP_SHADER").as_deref() == Ok("1")
+        && type_name == "BSLightingShaderProperty"
+    {
+        eprintln!("=== {type_name} body: {} bytes ===", raw.len());
+        for (i, chunk) in raw.chunks(4).enumerate() {
+            if chunk.len() < 4 {
+                break;
+            }
+            let b = [chunk[0], chunk[1], chunk[2], chunk[3]];
+            let f = f32::from_le_bytes(b);
+            let u = u32::from_le_bytes(b);
+            eprintln!(
+                "  [off {:>3}] f={:>14.5}  u={:<11} hex={:08x}",
+                i * 4,
+                f,
+                u,
+                u
+            );
+        }
+    }
     let mut r = Br::new(raw);
     let name_idx = r.read_i32_le()?;
     let name = resolve_string(strings, name_idx);
@@ -627,18 +928,27 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
     // Texture-set ref
     let texture_set_ref = r.read_i32_le()?;
 
-    // The remaining fields are decoded only when enough bytes are left,
-    // mirroring the defensive layout of the Python reference.
-    let mut shader_type: u32 = 0;
+    // Remaining fields, decoded defensively (only when enough bytes remain).
+    //
+    // ⚠ LAYOUT (verified 2026-08-12 by raw-byte decode of real SSE meshes — the
+    // Python reference this was ported from had a phantom `shader_type` read here
+    // that misaligned every field by 4 bytes: it corrupted glossiness (read 1.0
+    // instead of e.g. 80/720), specular colour (read the strength into blue →
+    // WineBottle01B [1,1,1]→[1,1,3]) and strength). The SSE `BSLightingShaderProperty`
+    // body has NO shader-type field at this offset; the true order right after the
+    // texture-set ref is:
+    //   emissive_color(3f) · emissive_mult(f) · texture_clamp(u32) · alpha(f) ·
+    //   refraction_strength(f) · glossiness(f) · specular_color(3f) ·
+    //   specular_strength(f) · lighting_effect_1(f) · lighting_effect_2(f) ·
+    //   [environment_map_scale(f) — present only when env-mapping is active].
+    let shader_type: u32 = 0; // not reliably decodable here; see field doc.
     let mut emissive_color: Vec3 = [0.0, 0.0, 0.0];
     let mut emissive_mult: f32 = 1.0;
     let mut glossiness: f32 = 80.0;
     let mut specular_strength: f32 = 1.0;
     let mut specular_color: Vec3 = [1.0, 1.0, 1.0];
+    let mut env_map_scale: f32 = 1.0;
 
-    if r.remaining() >= 4 {
-        shader_type = r.read_u32_le()?;
-    }
     if r.remaining() >= 12 {
         emissive_color = r.read_vec3()?;
     }
@@ -646,7 +956,7 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
         emissive_mult = r.read_f32_le()?;
     }
     if r.remaining() >= 4 {
-        r.advance(4)?; // texture clamp mode
+        r.advance(4)?; // texture clamp mode (u32)
     }
     if r.remaining() >= 12 {
         r.advance(8)?; // alpha + refraction strength
@@ -657,6 +967,13 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
     }
     if r.remaining() >= 4 {
         specular_strength = r.read_f32_le()?;
+    }
+    // Lighting Effect 1 & 2 (soft lighting / rim), then Environment Map Scale.
+    if r.remaining() >= 8 {
+        r.advance(8)?; // lighting effect 1 + 2
+    }
+    if r.remaining() >= 4 {
+        env_map_scale = r.read_f32_le()?;
     }
 
     Ok(NifShaderBlock {
@@ -673,7 +990,203 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
         glossiness,
         specular_strength,
         specular_color,
+        env_map_scale,
+        source_texture: None,
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        base_color_scale: 1.0,
+        falloff: None,
     })
+}
+
+/// Fields recovered from a structural SSE `BSEffectShaderProperty` decode.
+struct EffectSse {
+    sf1: u32,
+    sf2: u32,
+    uv_offset: [f32; 2],
+    uv_scale: [f32; 2],
+    source_texture: Option<String>,
+    base_color: [f32; 4],
+    base_color_scale: f32,
+    falloff: [f32; 4],
+}
+
+/// Parse a `BSEffectShaderProperty`. Recovers the inline **Source Texture** path
+/// (smoke/fire/glow/decal texture) AND the **Base Color** tint + **Base Color
+/// Scale** — the tint is what makes an Embers fire orange over a grey glow
+/// texture (`mx_lightglow`), or gives a decal its colour/alpha.
+///
+/// Preferred path is a sequential SSE decode (`decode_effect_sse`); if that
+/// doesn't land on sane data (LE meshes, Fallout-version effect shaders whose
+/// field order differs), fall back to a heuristic scan that recovers only the
+/// source texture and leaves the tint at its identity `[1; 4]` default.
+fn parse_effect_shader(type_name: &str, raw: &[u8]) -> NifShaderBlock {
+    let mut block = NifShaderBlock {
+        block_type: type_name.to_string(),
+        name: String::new(),
+        shader_type: 0,
+        texture_set_ref: -1,
+        shader_flags_1: 0,
+        shader_flags_2: 0,
+        uv_offset: [0.0, 0.0],
+        uv_scale: [1.0, 1.0],
+        emissive_color: [1.0, 1.0, 1.0],
+        emissive_mult: 1.0,
+        glossiness: 30.0,
+        specular_strength: 0.0,
+        specular_color: [0.0, 0.0, 0.0],
+        env_map_scale: 1.0,
+        source_texture: None,
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        base_color_scale: 1.0,
+        falloff: None,
+    };
+    // Diagnostic: NIF_DUMP_SHADER=effect prints the raw body + the decode result
+    // so the SSE field offsets can be verified against a real mesh.
+    if std::env::var("NIF_DUMP_SHADER").as_deref() == Ok("effect") {
+        eprint!("EFFECT raw ({} bytes):", raw.len());
+        for (i, b) in raw.iter().enumerate() {
+            if i % 16 == 0 {
+                eprint!("\n  {i:04}: ");
+            }
+            eprint!("{b:02x} ");
+        }
+        eprintln!();
+        eprintln!("  decode_effect_sse -> {:?}", {
+            decode_effect_sse(raw).map(|d| (d.source_texture, d.base_color, d.base_color_scale))
+        });
+    }
+    if let Some(dec) = decode_effect_sse(raw) {
+        block.shader_flags_1 = dec.sf1;
+        block.shader_flags_2 = dec.sf2;
+        block.uv_offset = dec.uv_offset;
+        block.uv_scale = dec.uv_scale;
+        block.source_texture = dec.source_texture;
+        block.base_color = dec.base_color;
+        block.base_color_scale = dec.base_color_scale;
+        // Keep falloff only when finite; a non-finite value becomes `None`
+        // (the renderer's no-fade sentinel) without discarding the rest.
+        block.falloff = dec
+            .falloff
+            .iter()
+            .all(|f| f.is_finite())
+            .then_some(dec.falloff);
+    } else {
+        block.source_texture = scan_source_texture(raw);
+    }
+    block
+}
+
+/// Sequential decode of an SSE `BSEffectShaderProperty` body (bs_version < 132:
+/// no `Num SF1`/`SF2` CRC arrays, no `BS_GTE_130` env-map SizedStrings). Layout
+/// after the shared `NiObjectNET` prefix (verified against `nifxml/nif.xml`):
+/// Shader Flags 1/2, UV Offset, UV Scale, Source Texture (SizedString),
+/// 4 control bytes, 4 falloff floats, **Base Color (Color4)**, **Base Color
+/// Scale (float)**. Returns `None` if any read fails or the recovered values
+/// aren't sane (a sign the layout wasn't SSE-shaped) so the caller can fall back.
+fn decode_effect_sse(raw: &[u8]) -> Option<EffectSse> {
+    let mut r = Br::new(raw);
+    // NiObjectNET prefix (SSE, string table): Name (i32), Num Extra Data List
+    // (u32) + that many Extra Data refs (i32 each), Controller (i32). Reading the
+    // count keeps the offsets right for animated effect shaders that carry extra
+    // data / a colour controller, unlike a fixed advance.
+    r.read_i32_le().ok()?; // Name (string ref)
+    let num_extra = r.read_u32_le().ok()?;
+    if num_extra > 64 {
+        return None; // implausible → the layout isn't SSE-shaped; fall back
+    }
+    r.advance(num_extra as usize * 4).ok()?; // Extra Data List refs
+    r.read_i32_le().ok()?; // Controller ref
+    let sf1 = r.read_u32_le().ok()?;
+    let sf2 = r.read_u32_le().ok()?;
+    let uv_offset = [r.read_f32_le().ok()?, r.read_f32_le().ok()?];
+    let uv_scale = [r.read_f32_le().ok()?, r.read_f32_le().ok()?];
+    let source_texture = read_effect_sized_string(&mut r)?;
+    r.advance(4).ok()?; // texture clamp mode + lighting influence + env-map min LOD + unused
+    // Falloff start/stop angle + start/stop opacity. The angles are DOT-PRODUCT
+    // thresholds (cosines), not degrees — used directly by the renderer to fade
+    // window light-shaft / god-ray meshes at grazing view angles.
+    let falloff = [
+        r.read_f32_le().ok()?, // falloff_start_angle
+        r.read_f32_le().ok()?, // falloff_stop_angle
+        r.read_f32_le().ok()?, // falloff_start_opacity
+        r.read_f32_le().ok()?, // falloff_stop_opacity
+    ];
+    let base_color = [
+        r.read_f32_le().ok()?,
+        r.read_f32_le().ok()?,
+        r.read_f32_le().ok()?,
+        r.read_f32_le().ok()?,
+    ];
+    let base_color_scale = r.read_f32_le().ok()?;
+    // NOTE: falloff finiteness is deliberately NOT part of this `sane` gate.
+    // The gate decides decode-vs-heuristic-fallback for the whole block; a
+    // non-finite falloff must not cost us the (independently valid) base_color /
+    // source_texture. Falloff is sanitized separately at the block assignment
+    // (a non-finite falloff there becomes `None` → the renderer's no-fade
+    // sentinel), so bad falloff bytes degrade only the fade, never the decode.
+    let sane = base_color
+        .iter()
+        .all(|c| c.is_finite() && (-0.001..=64.0).contains(c))
+        && base_color_scale.is_finite()
+        && (0.0..=360.0).contains(&base_color_scale)
+        && uv_scale.iter().all(|s| s.is_finite());
+    if !sane {
+        return None;
+    }
+    Some(EffectSse {
+        sf1,
+        sf2,
+        uv_offset,
+        uv_scale,
+        source_texture,
+        base_color,
+        base_color_scale,
+        falloff,
+    })
+}
+
+/// Read a NIF `SizedString` (`u32` length + bytes) as a texture path. Returns
+/// `Some(None)` for an empty string, `Some(Some(path))` for a printable one, and
+/// `None` (decode failure → caller falls back) if the length or bytes look wrong.
+fn read_effect_sized_string(r: &mut Br<'_>) -> Option<Option<String>> {
+    let len = r.read_u32_le().ok()? as usize;
+    if len > 4096 {
+        return None;
+    }
+    if len == 0 {
+        return Some(None);
+    }
+    r.need(len).ok()?;
+    let bytes = &r.data[r.pos..r.pos + len];
+    if !bytes.iter().all(|&c| c == 0 || (0x20..0x7f).contains(&c)) {
+        return None;
+    }
+    r.pos += len;
+    let s = String::from_utf8_lossy(bytes)
+        .trim_end_matches('\0')
+        .to_string();
+    Some(if s.is_empty() { None } else { Some(s) })
+}
+
+/// Heuristic fallback: scan for the first texture-path-looking SizedString when
+/// the structural decode can't be trusted. Recovers only the source texture.
+fn scan_source_texture(raw: &[u8]) -> Option<String> {
+    let mut i = 0usize;
+    while i + 4 <= raw.len() {
+        let len = u32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]) as usize;
+        if (4..=256).contains(&len) && i + 4 + len <= raw.len() {
+            let bytes = &raw[i + 4..i + 4 + len];
+            if bytes.iter().all(|&c| (0x20..0x7f).contains(&c)) {
+                let s = String::from_utf8_lossy(bytes);
+                let low = s.to_ascii_lowercase();
+                if low.ends_with(".dds") && (low.contains("textures") || low.contains('\\')) {
+                    return Some(s.into_owned());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn parse_texture_set(raw: &[u8]) -> Result<NifTextureSetBlock> {
@@ -1018,4 +1531,143 @@ pub(crate) fn read_block_bodies_from_cursor(
     header: &Header,
 ) -> Result<Vec<Vec<u8>>> {
     read_block_bodies(c, header)
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::strip_to_tris;
+
+    #[test]
+    fn unpacks_a_simple_strip() {
+        // Strip 0-1-2-3-4 -> 3 triangles with alternating winding.
+        let mut tris = Vec::new();
+        strip_to_tris(&[0, 1, 2, 3, 4], &mut tris);
+        assert_eq!(tris, vec![[0, 1, 2], [1, 3, 2], [2, 3, 4]]);
+    }
+
+    #[test]
+    fn drops_degenerate_stitch_triangles() {
+        // A repeated index (…2,2…) stitches two strips with zero-area triangles.
+        let mut tris = Vec::new();
+        strip_to_tris(&[0, 1, 2, 2, 3, 4], &mut tris);
+        // Windows (1,2,2) and (2,2,3) are degenerate and dropped.
+        assert_eq!(tris, vec![[0, 1, 2], [2, 4, 3]]);
+    }
+
+    #[test]
+    fn short_strip_yields_nothing() {
+        let mut tris = Vec::new();
+        strip_to_tris(&[0, 1], &mut tris);
+        assert!(tris.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod effect_shader_tests {
+    use super::parse_effect_shader;
+
+    /// Build a minimal SSE `BSEffectShaderProperty` body with the given source
+    /// texture, Base Color and Base Color Scale.
+    fn build_effect(src: &str, base_color: [f32; 4], scale: f32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // NiObjectNET Name ref
+        b.extend_from_slice(&0u32.to_le_bytes()); // Num Extra Data List = 0
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Controller ref = -1
+        b.extend_from_slice(&0x40000000u32.to_le_bytes()); // Shader Flags 1
+        b.extend_from_slice(&0x20u32.to_le_bytes()); // Shader Flags 2
+        b.extend_from_slice(&0.0f32.to_le_bytes()); // UV offset U
+        b.extend_from_slice(&0.0f32.to_le_bytes()); // UV offset V
+        b.extend_from_slice(&1.0f32.to_le_bytes()); // UV scale U
+        b.extend_from_slice(&1.0f32.to_le_bytes()); // UV scale V
+        b.extend_from_slice(&(src.len() as u32).to_le_bytes()); // Source Texture len
+        b.extend_from_slice(src.as_bytes()); // Source Texture bytes
+        b.extend_from_slice(&[3, 255, 0, 0]); // 4 control bytes
+        for f in [1.0f32, 0.25, 0.9, 0.1] {
+            b.extend_from_slice(&f.to_le_bytes()); // 4 falloff floats
+        }
+        for c in base_color {
+            b.extend_from_slice(&c.to_le_bytes()); // Base Color (Color4)
+        }
+        b.extend_from_slice(&scale.to_le_bytes()); // Base Color Scale
+        b
+    }
+
+    #[test]
+    fn recovers_base_color_and_source_texture() {
+        let raw = build_effect(
+            "textures\\fx\\fxfirelight01.dds",
+            [1.0, 0.45, 0.1, 1.0],
+            2.5,
+        );
+        let sh = parse_effect_shader("BSEffectShaderProperty", &raw);
+        assert_eq!(
+            sh.source_texture.as_deref(),
+            Some("textures\\fx\\fxfirelight01.dds")
+        );
+        assert_eq!(sh.base_color, [1.0, 0.45, 0.1, 1.0]);
+        assert_eq!(sh.base_color_scale, 2.5);
+        assert_eq!(sh.falloff, Some([1.0, 0.25, 0.9, 0.1]));
+    }
+
+    #[test]
+    fn garbage_falls_back_to_identity_tint() {
+        // A body too short / not SSE-shaped must not fabricate a tint; it stays
+        // at the identity default so effects render as they did before the decode.
+        let raw = vec![0u8; 8];
+        let sh = parse_effect_shader("BSEffectShaderProperty", &raw);
+        assert_eq!(sh.base_color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(sh.base_color_scale, 1.0);
+        assert_eq!(sh.falloff, None);
+    }
+}
+
+#[cfg(test)]
+mod particle_system_tests {
+    use super::parse_particle_system;
+
+    /// Build a minimal SSE `NiParticleSystem` body: NiObjectNET (name, 0 extra,
+    /// controller) + NiAVObject (flags, translation, rotation, scale, collision) +
+    /// bounding sphere + skin/shader/alpha refs.
+    fn build_ps(translation: [f32; 3], scale: f32, shader_ref: i32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Name ref
+        b.extend_from_slice(&0u32.to_le_bytes()); // Num Extra Data List = 0
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Controller ref
+        b.extend_from_slice(&14u32.to_le_bytes()); // NiAVObject flags
+        for c in translation {
+            b.extend_from_slice(&c.to_le_bytes()); // Translation
+        }
+        for c in [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] {
+            b.extend_from_slice(&c.to_le_bytes()); // Rotation (identity Mat3)
+        }
+        b.extend_from_slice(&scale.to_le_bytes()); // Scale
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Collision ref
+        b.extend_from_slice(&[0u8; 16]); // Bounding sphere (center + radius)
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Skin ref
+        b.extend_from_slice(&shader_ref.to_le_bytes()); // Shader property ref
+        b.extend_from_slice(&8i32.to_le_bytes()); // Alpha property ref
+        b
+    }
+
+    #[test]
+    fn recovers_transform_and_shader_ref() {
+        let raw = build_ps([10.0, 20.0, 30.0], 1.5, 7);
+        let s = parse_particle_system("NiParticleSystem", &raw, &[]).unwrap();
+        assert_eq!(s.translation, [10.0, 20.0, 30.0]);
+        assert_eq!(s.scale, 1.5);
+        assert_eq!(s.shader_ref, 7);
+        assert!(s.verts.is_empty()); // no particle geometry is decoded
+        assert!(s.tris.is_empty());
+    }
+
+    #[test]
+    fn body_without_refs_leaves_them_unset() {
+        // A body with a full NiObjectNET+NiAVObject header but no bounding sphere /
+        // refs (12 + 60 = 72 bytes) parses the transform but leaves refs at -1.
+        let mut raw = build_ps([1.0, 2.0, 3.0], 1.0, 5);
+        raw.truncate(72);
+        let s = parse_particle_system("NiParticleSystem", &raw, &[]).unwrap();
+        assert_eq!(s.translation, [1.0, 2.0, 3.0]);
+        assert_eq!(s.shader_ref, -1);
+    }
 }
