@@ -9,10 +9,11 @@ use nif_header::{NifBlock, NifError, NifFile};
 
 /// All 20 NIF files in test_assets/nif_samples/ (21 entries — two
 /// Sport_Bracelet variants, two zenitharamulet variants, etc.)
-const NIF_SAMPLES_DIR: &str = r"C:\Users\mikem\types\parsing\test_assets\nif_samples";
-
 fn sample_dir() -> PathBuf {
-    PathBuf::from(NIF_SAMPLES_DIR)
+    // SKYRIM_TEST_ASSETS is the shared asset root, outside every worktree.
+    // Was an absolute path into one checkout until 2026-08-26.
+    PathBuf::from(std::env::var("SKYRIM_TEST_ASSETS").unwrap_or_else(|_| "test_assets".to_string()))
+        .join("nif_samples")
 }
 
 fn all_nif_files() -> Vec<PathBuf> {
@@ -36,7 +37,7 @@ fn all_nif_files() -> Vec<PathBuf> {
 fn test_all_nif_samples_parse_successfully() {
     let files = all_nif_files();
     if files.is_empty() {
-        eprintln!("SKIP: no NIF files found in {NIF_SAMPLES_DIR}");
+        eprintln!("SKIP: no NIF files found in {}", sample_dir().display());
         return;
     }
     assert!(
