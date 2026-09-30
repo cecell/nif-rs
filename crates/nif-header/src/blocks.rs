@@ -149,6 +149,13 @@ pub const SHADER_TYPE_FACE_TINT: u32 = 4;
 /// for both shader types — this only affects what a debug dump or sidecar
 /// calls the tint.
 pub const SHADER_TYPE_TRAILING_TINT: u32 = 6;
+/// Deprecated alias — renamed to [`SHADER_TYPE_TRAILING_TINT`] (batch-3
+/// review finding 8): the earlier name implied a confidence this marker
+/// doesn't have (see that const's own doc — a `Skin_Tint` scar/blemish decal
+/// sets it too). Kept, not removed, since other lanes consume nif-header's
+/// public API and this batch doesn't own coordinating their call sites.
+#[deprecated(note = "renamed to SHADER_TYPE_TRAILING_TINT — see its doc")]
+pub const SHADER_TYPE_HAIR_TINT: u32 = SHADER_TYPE_TRAILING_TINT;
 
 /// `BSLightingShaderProperty` — material / shader information for a shape.
 #[derive(Debug, Clone)]
@@ -233,6 +240,18 @@ pub struct NifShaderBlock {
     /// body that coincidentally leaves the same remainder). `None` for every
     /// other material.
     pub trailing_tint_color: Option<Vec3>,
+}
+
+impl NifShaderBlock {
+    /// Deprecated alias — the field was renamed to
+    /// [`NifShaderBlock::trailing_tint_color`] (batch-3 review finding 8; see
+    /// that field's doc for why "hair" overclaims). Kept, not removed, since
+    /// other lanes consume nif-header's public API and this batch doesn't own
+    /// coordinating their call sites.
+    #[deprecated(note = "renamed to NifShaderBlock::trailing_tint_color — see its doc")]
+    pub fn hair_tint_color(&self) -> Option<Vec3> {
+        self.trailing_tint_color
+    }
 }
 
 /// `BSShaderTextureSet` — list of texture paths referenced by a shader block.
