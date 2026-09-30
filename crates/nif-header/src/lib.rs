@@ -37,6 +37,8 @@ mod compat;
 mod error;
 mod parser;
 
+#[allow(deprecated)]
+pub use blocks::SHADER_TYPE_HAIR_TINT;
 pub use blocks::{
     Mat3, NifBlock, NifNodeBlock, NifShaderBlock, NifShapeBlock, NifSkinDataBlock,
     NifSkinInstanceBlock, NifSkinPartitionBlock, NifTextureSetBlock, Rgba, SHADER_TYPE_FACE_TINT,

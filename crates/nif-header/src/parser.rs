@@ -527,7 +527,21 @@ fn parse_shape(
     let mut tris: Vec<[u16; 3]> = Vec::new();
 
     if data_size > 0 && has_vertex {
-        for _ in 0..num_verts {
+        // The low nibble of `vertex_desc` is the file's own declared
+        // per-vertex byte count in 4-byte words (0 for some legacy/degenerate
+        // shapes, in which case there's no declared stride to self-correct
+        // against — the per-field reads below are the only source of truth).
+        // Re-seeking to it at the top of every vertex, rather than trusting
+        // the sum of the per-field reads to land exactly on the next vertex,
+        // means an unhandled future flag bit cascades a silent field-shift
+        // into just ONE vertex instead of every later one — the failure mode
+        // the missing VF_EYEDATA bit produced before `has_eye_data` was added.
+        let vertex_start = r.pos;
+        let stride = ((vertex_desc & 0xF) * 4) as usize;
+        for i in 0..num_verts {
+            if stride != 0 {
+                r.pos = vertex_start + i * stride;
+            }
             // Position x, y, z
             let vx = r.read_f32_le()?;
             let vy = r.read_f32_le()?;
@@ -1365,7 +1379,16 @@ fn parse_skin_partition(raw: &[u8]) -> Result<NifSkinPartitionBlock> {
         let mut gr = Br::new(&raw[..gend]);
         gr.pos = gstart;
 
-        for _ in 0..num_gverts {
+        for i in 0..num_gverts {
+            // Re-seek to the file-declared stride at the top of every vertex
+            // rather than trusting the sum of the per-field reads below to
+            // land exactly on the next vertex — an unhandled future flag bit
+            // would otherwise cascade a silent field-shift into every later
+            // vertex, the same way the missing VF_EYEDATA bit once did (see
+            // `has_sp_eye_data`'s doc). `gvert_size` is the file's own
+            // authoritative per-vertex byte count (`gdata_size / gvert_size
+            // == num_gverts`, already relied on above).
+            gr.pos = gstart + i * gvert_size;
             if has_sp_vert {
                 let vx = gr.read_f32_le()?;
                 let vy = gr.read_f32_le()?;
@@ -1714,5 +1737,194 @@ mod particle_system_tests {
         let s = parse_particle_system("NiParticleSystem", &raw, &[]).unwrap();
         assert_eq!(s.translation, [1.0, 2.0, 3.0]);
         assert_eq!(s.shader_ref, -1);
+    }
+}
+
+#[cfg(test)]
+mod shape_vertex_tests {
+    use super::{parse_shape, parse_skin_partition};
+
+    /// Three known fp16 bit patterns (exact — no rounding), used as vertex UVs
+    /// below: 0.25 = 0x3400, 0.5 = 0x3800, 0.75 = 0x3A00 (verified against
+    /// `half_to_f32`'s own decode formula by hand).
+    const F16_0_25: [u8; 2] = 0x3400u16.to_le_bytes();
+    const F16_0_50: [u8; 2] = 0x3800u16.to_le_bytes();
+    const F16_0_75: [u8; 2] = 0x3A00u16.to_le_bytes();
+
+    /// Shared `NiObjectNET` (12) + `NiAVObject` (60, identity transform) +
+    /// bounding sphere (16) + skin/shader/alpha refs (12) + `vertex_desc`
+    /// (8, `(vf << 44) | stride_words`) + num_tris (u32, SSE) + num_verts
+    /// (u16) + data_size (u32) header `parse_shape` expects before its own
+    /// per-vertex loop — 118 bytes total.
+    fn build_shape_header(vf: u32, stride_words: u32, num_verts: u16, data_size: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Name ref
+        b.extend_from_slice(&0u32.to_le_bytes()); // Num Extra Data List
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Controller ref
+        b.extend_from_slice(&14u32.to_le_bytes()); // NiAVObject flags
+        for c in [0.0f32, 0.0, 0.0] {
+            b.extend_from_slice(&c.to_le_bytes()); // Translation
+        }
+        for c in [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] {
+            b.extend_from_slice(&c.to_le_bytes()); // Rotation (identity)
+        }
+        b.extend_from_slice(&1.0f32.to_le_bytes()); // Scale
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Collision ref
+        b.extend_from_slice(&[0u8; 16]); // Bounding sphere
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Skin ref
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Shader ref
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Alpha ref
+        let vertex_desc = ((vf as u64) << 44) | (stride_words as u64 & 0xF);
+        b.extend_from_slice(&vertex_desc.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes()); // num_tris (SSE, u32) — 0
+        b.extend_from_slice(&num_verts.to_le_bytes());
+        b.extend_from_slice(&data_size.to_le_bytes());
+        b
+    }
+
+    /// VF_VERTEX|VF_UVS|VF_NORMAL|VF_EYEDATA (0x001|0x002|0x008|0x100 =
+    /// 0x10B) — same eye-data bit `has_eye_data` gates (see its doc at the
+    /// top of `parse_shape`) exercised end to end through the public entry
+    /// point, with NO declared stride (low nibble 0) so this specifically
+    /// pins the sequential eye-data `advance(4)` skip in isolation, not the
+    /// stride guard added alongside it (that's `stride_guard_recovers_...`
+    /// below). 2 vertices, 28 bytes each (pos 12 + pad 4 + uv 4 + normal 3 +
+    /// bitangent-Y-byte 1 + eye-data 4).
+    #[test]
+    fn eye_data_bit_does_not_desync_the_next_vertex() {
+        let mut raw = build_shape_header(0x10B, 0, 2, 56);
+        // Vertex 1.
+        raw.extend_from_slice(&1.0f32.to_le_bytes());
+        raw.extend_from_slice(&2.0f32.to_le_bytes());
+        raw.extend_from_slice(&3.0f32.to_le_bytes());
+        raw.extend_from_slice(&0.0f32.to_le_bytes()); // padding (no tangent)
+        raw.extend_from_slice(&F16_0_25); // U
+        raw.extend_from_slice(&F16_0_75); // V
+        raw.extend_from_slice(&[127i8 as u8, 0, 0]); // normal
+        raw.push(0); // bitangent-Y byte (unused, no tangent)
+        raw.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes()); // Eye Data (skipped)
+        // Vertex 2 — the one under test.
+        raw.extend_from_slice(&4.0f32.to_le_bytes());
+        raw.extend_from_slice(&5.0f32.to_le_bytes());
+        raw.extend_from_slice(&6.0f32.to_le_bytes());
+        raw.extend_from_slice(&0.0f32.to_le_bytes());
+        raw.extend_from_slice(&F16_0_50); // U
+        raw.extend_from_slice(&F16_0_50); // V
+        raw.extend_from_slice(&[0, 127i8 as u8, 0]); // normal
+        raw.push(0);
+        raw.extend_from_slice(&0xCAFE_F00Du32.to_le_bytes()); // Eye Data (skipped)
+
+        let shape = parse_shape("BSTriShape", &raw, &[], 131).expect("parses");
+        assert_eq!(shape.verts, vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+        let uvs = shape.uvs.expect("uvs present");
+        assert_eq!(uvs.len(), 2);
+        assert!((uvs[1][0] - 0.5).abs() < 1e-6 && (uvs[1][1] - 0.5).abs() < 1e-6);
+        let normals = shape.normals.expect("normals present");
+        assert!((normals[1][1] - 1.0).abs() < 1e-6);
+        // Without `if has_eye_data { r.advance(4)?; }`, vertex 2 would start 4
+        // bytes early and read part of vertex 1's Eye Data / vertex 2's own
+        // position as its UV instead of the true F16_0_50/F16_0_50 pair —
+        // checked by temporarily deleting that `advance(4)?` call and
+        // re-running: `uvs[1]` decoded as garbage and this assertion failed.
+    }
+
+    /// A per-vertex stride LARGER than the sum of every field this parser
+    /// knows how to read (the case an unmodeled future flag bit would
+    /// produce — see `parse_shape`'s `stride` doc). VF_VERTEX|VF_UVS only
+    /// (0x003): known fields sum to 20 bytes/vertex (pos 12 + pad 4 + uv 4),
+    /// but the file declares 24 (an extra, unmodeled 4-byte field after each
+    /// vertex — low nibble 6, i.e. `6 * 4 = 24`). Only the stride-guard
+    /// re-seek keeps vertex 2 aligned.
+    #[test]
+    fn stride_guard_recovers_from_an_unmodeled_trailing_field() {
+        let mut raw = build_shape_header(0x003, 6, 2, 48);
+        // Vertex 1 (24 real bytes: pos 12 + pad 4 + uv 4 + 4 unmodeled).
+        raw.extend_from_slice(&10.0f32.to_le_bytes());
+        raw.extend_from_slice(&20.0f32.to_le_bytes());
+        raw.extend_from_slice(&30.0f32.to_le_bytes());
+        raw.extend_from_slice(&0.0f32.to_le_bytes());
+        raw.extend_from_slice(&F16_0_25); // U
+        raw.extend_from_slice(&F16_0_75); // V
+        raw.extend_from_slice(&0xAAAA_AAAAu32.to_le_bytes()); // unmodeled field
+        // Vertex 2 — the one under test.
+        raw.extend_from_slice(&40.0f32.to_le_bytes());
+        raw.extend_from_slice(&50.0f32.to_le_bytes());
+        raw.extend_from_slice(&60.0f32.to_le_bytes());
+        raw.extend_from_slice(&0.0f32.to_le_bytes());
+        raw.extend_from_slice(&F16_0_50); // U
+        raw.extend_from_slice(&F16_0_50); // V
+        raw.extend_from_slice(&0xBBBB_BBBBu32.to_le_bytes()); // unmodeled field
+
+        let shape = parse_shape("BSTriShape", &raw, &[], 131).expect("parses");
+        assert_eq!(shape.verts, vec![[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]]);
+        let uvs = shape.uvs.expect("uvs present");
+        assert!(
+            (uvs[1][0] - 0.5).abs() < 1e-6 && (uvs[1][1] - 0.5).abs() < 1e-6,
+            "vertex 2's UV should be [0.5, 0.5], got {:?} — without the stride \
+             re-seek, sequential reads land 4 bytes early (inside the unmodeled \
+             field) and desync every field from here on",
+            uvs[1]
+        );
+    }
+
+    /// `parse_skin_partition`'s global vertex block header: num_partitions
+    /// (u32, 0) + gdata_size (u32) + gvert_size (u32) + gvert_desc (u64,
+    /// `(gvf << 44) | 0`) — 20 bytes before the global vertex data itself.
+    fn build_skin_partition_header(gvf: u32, gvert_size: u32, gdata_size: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&0u32.to_le_bytes()); // num_partitions
+        b.extend_from_slice(&gdata_size.to_le_bytes());
+        b.extend_from_slice(&gvert_size.to_le_bytes());
+        let gvert_desc = (gvf as u64) << 44;
+        b.extend_from_slice(&gvert_desc.to_le_bytes());
+        b
+    }
+
+    /// Stride-guard counterpart for `parse_skin_partition`: `gvert_size`
+    /// declares 24 bytes/vertex, but VF_VERTEX|VF_UVS alone (0x003) only
+    /// accounts for 20 (pos 12 + pad 4 + uv 4) — the extra 4 is an
+    /// unmodeled trailing field, exactly like the shape-level test above.
+    ///
+    /// `parse_skin_partition` has NO conditional fallback on this guard the
+    /// way `parse_shape` does (`gvert_size` is always a real file field
+    /// here, never legitimately absent) — it reseeks to
+    /// `gstart + i * gvert_size` at the top of EVERY iteration
+    /// unconditionally. That makes THIS test the load-bearing one for this
+    /// path, and makes `has_sp_eye_data`'s own `advance(4)` un-testable in
+    /// isolation: with the unconditional reseek in place, deleting that
+    /// `advance(4)` produces byte-for-byte identical output, because every
+    /// vertex's read position is re-derived from `gvert_size` regardless of
+    /// where the PREVIOUS vertex's reads left off (checked by hand: deleting
+    /// it and rerunning every test in this module left them all green). The
+    /// shape-level `eye_data_bit_does_not_desync_the_next_vertex` above still
+    /// pins that exact bug for `parse_shape`, where the stride guard has a
+    /// zero-stride fallback and so does NOT subsume it.
+    #[test]
+    fn skin_partition_stride_guard_recovers_from_an_unmodeled_trailing_field() {
+        let mut raw = build_skin_partition_header(0x003, 24, 48);
+        raw.extend_from_slice(&10.0f32.to_le_bytes());
+        raw.extend_from_slice(&20.0f32.to_le_bytes());
+        raw.extend_from_slice(&30.0f32.to_le_bytes());
+        raw.extend_from_slice(&0.0f32.to_le_bytes());
+        raw.extend_from_slice(&F16_0_25);
+        raw.extend_from_slice(&F16_0_75);
+        raw.extend_from_slice(&0xAAAA_AAAAu32.to_le_bytes());
+        raw.extend_from_slice(&40.0f32.to_le_bytes());
+        raw.extend_from_slice(&50.0f32.to_le_bytes());
+        raw.extend_from_slice(&60.0f32.to_le_bytes());
+        raw.extend_from_slice(&0.0f32.to_le_bytes());
+        raw.extend_from_slice(&F16_0_50);
+        raw.extend_from_slice(&F16_0_50);
+        raw.extend_from_slice(&0xBBBB_BBBBu32.to_le_bytes());
+
+        let sp = parse_skin_partition(&raw).expect("parses");
+        let verts = sp.verts.expect("verts present");
+        assert_eq!(verts, vec![[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]]);
+        let uvs = sp.uvs.expect("uvs present");
+        assert!(
+            (uvs[1][0] - 0.5).abs() < 1e-6 && (uvs[1][1] - 0.5).abs() < 1e-6,
+            "vertex 2's UV should be [0.5, 0.5], got {:?}",
+            uvs[1]
+        );
     }
 }
