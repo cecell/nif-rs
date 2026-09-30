@@ -133,8 +133,22 @@ pub struct NifShapeBlock {
 /// field's doc for why they are computed post-parse (`NifFile::
 /// resolve_shader_hints`) rather than decoded from a fixed on-disk offset.
 pub const SHADER_TYPE_FACE_TINT: u32 = 4;
-/// See [`SHADER_TYPE_FACE_TINT`].
-pub const SHADER_TYPE_HAIR_TINT: u32 = 6;
+/// Set for a shader that decoded a trailing 12-byte tint colour (see
+/// [`NifShaderBlock::trailing_tint_color`]) AND whose texture set rules out
+/// an Eye_Envmap false-positive. **Not the same confidence as
+/// [`SHADER_TYPE_FACE_TINT`]**: nif.xml's real `BSLightingShaderType` enum
+/// has BOTH `Hair_Tint` (6) and `Skin_Tint` (5) leaving a trailing colour in
+/// this position, and nif-header can't yet tell them apart from the body
+/// alone (would need the actual on-disk shader-type field, which isn't
+/// reliably positioned here — see [`NifShaderBlock::shader_type`]'s doc).
+/// Named for its VALUE (6, `Hair_Tint`'s enum value) as the more common case
+/// (hair/brow/beard), not as a verified identification — a scar/blemish
+/// decal (`Skin_Tint`, 5) can set this too (observed: a NIF's
+/// `MarksFemaleHumanoid03LeftGash` scar shape). The RENDERED result is
+/// unaffected either way — NifSkope applies the identical straight multiply
+/// for both shader types — this only affects what a debug dump or sidecar
+/// calls the tint.
+pub const SHADER_TYPE_TRAILING_TINT: u32 = 6;
 
 /// `BSLightingShaderProperty` — material / shader information for a shape.
 #[derive(Debug, Clone)]
@@ -150,10 +164,11 @@ pub struct NifShaderBlock {
     /// present/aligned for shipped SSE `BSLightingShaderProperty` bodies (see
     /// `parser::parse_shader`'s field-layout note). Instead, [`NifFile::
     /// resolve_shader_hints`] DERIVES [`SHADER_TYPE_FACE_TINT`] and
-    /// [`SHADER_TYPE_HAIR_TINT`] from evidence that IS reliable — texture-slot
-    /// content and a decoded trailing tint colour — after every block has
-    /// parsed. Left `0` ("not recognised as Face_Tint or Hair_Tint"; not
-    /// necessarily truly Default) for everything else, including Eye_Envmap,
+    /// [`SHADER_TYPE_TRAILING_TINT`] from evidence that IS reliable —
+    /// texture-slot content and a decoded trailing tint colour — after every
+    /// block has parsed. Left `0` ("not recognised as Face_Tint or a
+    /// trailing-tint shader"; not necessarily truly Default) for everything
+    /// else, including Eye_Envmap,
     /// which this crate does not attempt to identify. Env-mapping (glass/
     /// metal reflection) is separately gated on the SLSF1 Environment_Mapping
     /// flag (`shader_flags_1 & 0x80`), not this field.
@@ -202,18 +217,22 @@ pub struct NifShaderBlock {
     /// `None` for `BSLightingShaderProperty` and when the effect layout can't be
     /// decoded.
     pub falloff: Option<[f32; 4]>,
-    /// Hair Tint Color (RGB), decoded from a trailing 3-float tail on the
-    /// shader body that a `Hair_Tint`-shaded shape carries after its other
-    /// fields (verified against a real FaceGen NIF: a character's hair AND
-    /// eyebrow shapes both carry the identical extra 12 bytes decoding to a
-    /// plausible RGB triple, matching Skyrim's brow-follows-hair-colour
-    /// behaviour — see `parser::parse_shader`). Tentatively set whenever
-    /// exactly 12 bytes remain after the normally-decoded fields; [`NifFile::
+    /// Trailing tint colour (RGB), decoded from a trailing 3-float tail on
+    /// the shader body that a `Hair_Tint`(6)- or `Skin_Tint`(5)-shaded shape
+    /// carries after its other fields (verified against a real FaceGen NIF:
+    /// a character's hair AND eyebrow shapes both carry the identical extra
+    /// 12 bytes decoding to a plausible RGB triple, matching Skyrim's
+    /// brow-follows-hair-colour behaviour — see `parser::parse_shader`).
+    /// **Not necessarily hair** despite the common case — see
+    /// [`SHADER_TYPE_TRAILING_TINT`]'s doc; a scar/blemish decal
+    /// (`Skin_Tint`) leaves the same 12-byte remainder and nif-header can't
+    /// yet tell the two apart. Tentatively set whenever exactly 12 bytes
+    /// remain after the normally-decoded fields; [`NifFile::
     /// resolve_shader_hints`] then clears it back to `None` for a shape whose
     /// texture set proves it's actually something else (e.g. an Eye_Envmap
     /// body that coincidentally leaves the same remainder). `None` for every
     /// other material.
-    pub hair_tint_color: Option<Vec3>,
+    pub trailing_tint_color: Option<Vec3>,
 }
 
 /// `BSShaderTextureSet` — list of texture paths referenced by a shader block.
