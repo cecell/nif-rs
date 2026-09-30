@@ -496,6 +496,14 @@ fn parse_shape(
     let has_tangent = vf & 0x010 != 0;
     let has_color = vf & 0x020 != 0;
     let has_skinning = vf & 0x040 != 0;
+    // VF_EYEDATA (bit 8, 0x100): an extra per-vertex f32 (eye-tracking/env-map
+    // data) trailing the record, set on eye shapes specifically (verified:
+    // `FemaleEyesHumanIceBlue`'s vertex_desc is 0x55a vs a non-eye skinned
+    // shape's 0x45a — the ONLY bit difference is 0x100). Missing this shifted
+    // every field of every LATER vertex by 4 bytes, producing cascading
+    // garbage positions/normals/UVs (root cause of the FaceGen capture eye
+    // render defect: the eyeball's iris/pupil UV read as noise).
+    let has_eye_data = vf & 0x100 != 0;
 
     // SSE (bs_version >= 130) uses u32 for num_tris; LE uses u16.
     let num_tris = if bs_version >= 130 {
@@ -589,6 +597,10 @@ fn parse_shape(
                 let i3 = r.read_u8()?;
                 bone_weights_list.push([w0, w1, w2, w3]);
                 bone_indices_list.push([i0, i1, i2, i3]);
+            }
+
+            if has_eye_data {
+                r.advance(4)?; // Eye Data (f32), trails the per-vertex record.
             }
         }
 
@@ -1306,6 +1318,11 @@ fn parse_skin_partition(raw: &[u8]) -> Result<NifSkinPartitionBlock> {
     let has_sp_tangent = gvf & 0x010 != 0;
     let has_sp_color = gvf & 0x020 != 0;
     let has_sp_skinning = gvf & 0x040 != 0;
+    // VF_EYEDATA (bit 8) — see `parse_shape`'s identical flag for the root
+    // cause this closes: the SAME vertex-format word (and the SAME missing
+    // bit) governs the shared skin-partition global vertex block that eye
+    // shapes actually source their geometry from.
+    let has_sp_eye_data = gvf & 0x100 != 0;
 
     let mut sp_verts: Option<Vec<Vec3>> = None;
     let mut sp_normals: Option<Vec<Vec3>> = None;
@@ -1413,6 +1430,10 @@ fn parse_skin_partition(raw: &[u8]) -> Result<NifSkinPartitionBlock> {
                 if let Some(bi) = sp_bone_indices.as_mut() {
                     bi.push([i0, i1, i2, i3]);
                 }
+            }
+
+            if has_sp_eye_data {
+                gr.advance(4)?; // Eye Data (f32), trails the per-vertex record.
             }
         }
     }
