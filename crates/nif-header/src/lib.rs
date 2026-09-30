@@ -40,7 +40,7 @@ mod parser;
 pub use blocks::{
     Mat3, NifBlock, NifNodeBlock, NifShaderBlock, NifShapeBlock, NifSkinDataBlock,
     NifSkinInstanceBlock, NifSkinPartitionBlock, NifTextureSetBlock, Rgba, SHADER_TYPE_FACE_TINT,
-    SHADER_TYPE_HAIR_TINT, SkinTransform, Vec3,
+    SHADER_TYPE_TRAILING_TINT, SkinTransform, Vec3,
 };
 pub use compat::{
     LE_ONLY_BLOCK_TYPES, NifCompat, NifEngine, SSE_ONLY_BLOCK_TYPES, check_compat, format_version,
@@ -279,20 +279,22 @@ impl NifFile {
     }
 
     /// Derive [`NifShaderBlock::shader_type`] (`SHADER_TYPE_FACE_TINT` /
-    /// `SHADER_TYPE_HAIR_TINT`) from evidence nif-header CAN decode reliably,
-    /// since the real on-disk shader-type field isn't reliably positioned for
-    /// shipped SSE `BSLightingShaderProperty` bodies (see that field's doc).
-    /// Two passes:
+    /// `SHADER_TYPE_TRAILING_TINT`) from evidence nif-header CAN decode
+    /// reliably, since the real on-disk shader-type field isn't reliably
+    /// positioned for shipped SSE `BSLightingShaderProperty` bodies (see that
+    /// field's doc). Two passes:
     ///   1. A shader whose `BSShaderTextureSet` texture slot 6 (0-indexed)
     ///      holds a `...FaceGenData\FaceTint\...` path is marked Face_Tint.
     ///   2. A shader that tentatively decoded a trailing
-    ///      [`NifShaderBlock::hair_tint_color`] (see `parser::parse_shader`)
-    ///      is confirmed Hair_Tint only when its texture set's env-map slots
-    ///      (4 = cubemap, 5 = mask) are BOTH empty — this rules out an
-    ///      Eye_Envmap shape, whose different (undecoded) field layout can
-    ///      coincidentally leave the same 12-byte remainder. A shader that
-    ///      fails this check has its speculative `hair_tint_color` cleared
-    ///      rather than reported as a plausible-looking but wrong colour.
+    ///      [`NifShaderBlock::trailing_tint_color`] (see `parser::parse_shader`)
+    ///      is confirmed (marked [`SHADER_TYPE_TRAILING_TINT`] — Hair_Tint OR
+    ///      Skin_Tint, see that constant's doc) only when its texture set's
+    ///      env-map slots (4 = cubemap, 5 = mask) are BOTH empty — this rules
+    ///      out an Eye_Envmap shape, whose different (undecoded) field layout
+    ///      can coincidentally leave the same 12-byte remainder. A shader
+    ///      that fails this check has its speculative `trailing_tint_color`
+    ///      cleared rather than reported as a plausible-looking but wrong
+    ///      colour.
     fn resolve_shader_hints(&mut self) {
         fn texture_slots(blocks: &[NifBlock], texture_set_ref: i32) -> Option<&[String]> {
             if texture_set_ref < 0 {
@@ -326,7 +328,7 @@ impl NifFile {
                 face_tint.push(i);
                 continue;
             }
-            if s.hair_tint_color.is_some() {
+            if s.trailing_tint_color.is_some() {
                 if slot_empty(textures, 4) && slot_empty(textures, 5) {
                     hair_tint.push(i);
                 } else {
@@ -341,12 +343,12 @@ impl NifFile {
         }
         for i in hair_tint {
             if let Some(NifBlock::Shader(s)) = self.blocks.get_mut(i) {
-                s.shader_type = blocks::SHADER_TYPE_HAIR_TINT;
+                s.shader_type = blocks::SHADER_TYPE_TRAILING_TINT;
             }
         }
         for i in clear_hair_tint {
             if let Some(NifBlock::Shader(s)) = self.blocks.get_mut(i) {
-                s.hair_tint_color = None;
+                s.trailing_tint_color = None;
             }
         }
     }
