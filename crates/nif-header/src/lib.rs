@@ -39,7 +39,8 @@ mod parser;
 
 pub use blocks::{
     Mat3, NifBlock, NifNodeBlock, NifShaderBlock, NifShapeBlock, NifSkinDataBlock,
-    NifSkinInstanceBlock, NifSkinPartitionBlock, NifTextureSetBlock, Rgba, SkinTransform, Vec3,
+    NifSkinInstanceBlock, NifSkinPartitionBlock, NifTextureSetBlock, Rgba, SHADER_TYPE_FACE_TINT,
+    SHADER_TYPE_HAIR_TINT, SkinTransform, Vec3,
 };
 pub use compat::{
     LE_ONLY_BLOCK_TYPES, NifCompat, NifEngine, SSE_ONLY_BLOCK_TYPES, check_compat, format_version,
@@ -273,7 +274,81 @@ impl NifFile {
         };
         nif.resolve_tri_shape_data();
         nif.resolve_skinned_shapes();
+        nif.resolve_shader_hints();
         Ok(nif)
+    }
+
+    /// Derive [`NifShaderBlock::shader_type`] (`SHADER_TYPE_FACE_TINT` /
+    /// `SHADER_TYPE_HAIR_TINT`) from evidence nif-header CAN decode reliably,
+    /// since the real on-disk shader-type field isn't reliably positioned for
+    /// shipped SSE `BSLightingShaderProperty` bodies (see that field's doc).
+    /// Two passes:
+    ///   1. A shader whose `BSShaderTextureSet` texture slot 6 (0-indexed)
+    ///      holds a `...FaceGenData\FaceTint\...` path is marked Face_Tint.
+    ///   2. A shader that tentatively decoded a trailing
+    ///      [`NifShaderBlock::hair_tint_color`] (see `parser::parse_shader`)
+    ///      is confirmed Hair_Tint only when its texture set's env-map slots
+    ///      (4 = cubemap, 5 = mask) are BOTH empty — this rules out an
+    ///      Eye_Envmap shape, whose different (undecoded) field layout can
+    ///      coincidentally leave the same 12-byte remainder. A shader that
+    ///      fails this check has its speculative `hair_tint_color` cleared
+    ///      rather than reported as a plausible-looking but wrong colour.
+    fn resolve_shader_hints(&mut self) {
+        fn texture_slots(blocks: &[NifBlock], texture_set_ref: i32) -> Option<&[String]> {
+            if texture_set_ref < 0 {
+                return None;
+            }
+            match blocks.get(texture_set_ref as usize) {
+                Some(NifBlock::TextureSet(ts)) => Some(&ts.textures),
+                _ => None,
+            }
+        }
+        let slot_empty = |textures: Option<&[String]>, idx: usize| -> bool {
+            textures
+                .and_then(|t| t.get(idx))
+                .map(|p| p.is_empty())
+                .unwrap_or(true)
+        };
+
+        let mut face_tint: Vec<usize> = Vec::new();
+        let mut hair_tint: Vec<usize> = Vec::new();
+        let mut clear_hair_tint: Vec<usize> = Vec::new();
+        for (i, block) in self.blocks.iter().enumerate() {
+            let NifBlock::Shader(s) = block else {
+                continue;
+            };
+            let textures = texture_slots(&self.blocks, s.texture_set_ref);
+            let is_face_tint = textures.and_then(|t| t.get(6)).is_some_and(|p| {
+                let lower = p.to_ascii_lowercase();
+                lower.contains("facegendata") && lower.contains("facetint")
+            });
+            if is_face_tint {
+                face_tint.push(i);
+                continue;
+            }
+            if s.hair_tint_color.is_some() {
+                if slot_empty(textures, 4) && slot_empty(textures, 5) {
+                    hair_tint.push(i);
+                } else {
+                    clear_hair_tint.push(i);
+                }
+            }
+        }
+        for i in face_tint {
+            if let Some(NifBlock::Shader(s)) = self.blocks.get_mut(i) {
+                s.shader_type = blocks::SHADER_TYPE_FACE_TINT;
+            }
+        }
+        for i in hair_tint {
+            if let Some(NifBlock::Shader(s)) = self.blocks.get_mut(i) {
+                s.shader_type = blocks::SHADER_TYPE_HAIR_TINT;
+            }
+        }
+        for i in clear_hair_tint {
+            if let Some(NifBlock::Shader(s)) = self.blocks.get_mut(i) {
+                s.hair_tint_color = None;
+            }
+        }
     }
 
     /// Stitch OLD `NiTriShape` geometry into place: for each `NiTriShape` (whose

@@ -128,6 +128,14 @@ pub struct NifShapeBlock {
     pub data_ref: i32,
 }
 
+/// Well-known `BSLightingShaderPropertyShaderType` enum values (NifSkope),
+/// used as DERIVED markers for [`NifShaderBlock::shader_type`] — see that
+/// field's doc for why they are computed post-parse (`NifFile::
+/// resolve_shader_hints`) rather than decoded from a fixed on-disk offset.
+pub const SHADER_TYPE_FACE_TINT: u32 = 4;
+/// See [`SHADER_TYPE_FACE_TINT`].
+pub const SHADER_TYPE_HAIR_TINT: u32 = 6;
+
 /// `BSLightingShaderProperty` — material / shader information for a shape.
 #[derive(Debug, Clone)]
 pub struct NifShaderBlock {
@@ -136,10 +144,19 @@ pub struct NifShaderBlock {
     /// Resolved name string.
     pub name: String,
     /// Skyrim shader sub-type (`BSLightingShaderType`): 0 = Default, 1 =
-    /// Environment Map, 5 = Eye Environment Map, … ⚠ NOT reliably decoded for
-    /// SSE `BSLightingShaderProperty` (the on-disk field is not at a fixed
-    /// post-header offset); currently left 0. Env-mapping is instead gated on the
-    /// SLSF1 Environment_Mapping flag (`shader_flags_1 & 0x80`).
+    /// Environment Map, 5 = Eye Environment Map, … ⚠ NOT decoded from a fixed
+    /// on-disk offset — raw-byte dumps of real SSE meshes (`NIF_DUMP_SHADER=1`)
+    /// show the field nif.xml documents at this position is not reliably
+    /// present/aligned for shipped SSE `BSLightingShaderProperty` bodies (see
+    /// `parser::parse_shader`'s field-layout note). Instead, [`NifFile::
+    /// resolve_shader_hints`] DERIVES [`SHADER_TYPE_FACE_TINT`] and
+    /// [`SHADER_TYPE_HAIR_TINT`] from evidence that IS reliable — texture-slot
+    /// content and a decoded trailing tint colour — after every block has
+    /// parsed. Left `0` ("not recognised as Face_Tint or Hair_Tint"; not
+    /// necessarily truly Default) for everything else, including Eye_Envmap,
+    /// which this crate does not attempt to identify. Env-mapping (glass/
+    /// metal reflection) is separately gated on the SLSF1 Environment_Mapping
+    /// flag (`shader_flags_1 & 0x80`), not this field.
     pub shader_type: u32,
     /// Block index of a `BSShaderTextureSet`, or `-1`.
     pub texture_set_ref: i32,
@@ -185,6 +202,18 @@ pub struct NifShaderBlock {
     /// `None` for `BSLightingShaderProperty` and when the effect layout can't be
     /// decoded.
     pub falloff: Option<[f32; 4]>,
+    /// Hair Tint Color (RGB), decoded from a trailing 3-float tail on the
+    /// shader body that a `Hair_Tint`-shaded shape carries after its other
+    /// fields (verified against a real FaceGen NIF: a character's hair AND
+    /// eyebrow shapes both carry the identical extra 12 bytes decoding to a
+    /// plausible RGB triple, matching Skyrim's brow-follows-hair-colour
+    /// behaviour — see `parser::parse_shader`). Tentatively set whenever
+    /// exactly 12 bytes remain after the normally-decoded fields; [`NifFile::
+    /// resolve_shader_hints`] then clears it back to `None` for a shape whose
+    /// texture set proves it's actually something else (e.g. an Eye_Envmap
+    /// body that coincidentally leaves the same remainder). `None` for every
+    /// other material.
+    pub hair_tint_color: Option<Vec3>,
 }
 
 /// `BSShaderTextureSet` — list of texture paths referenced by a shader block.

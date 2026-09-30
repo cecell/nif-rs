@@ -972,9 +972,30 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
     if r.remaining() >= 8 {
         r.advance(8)?; // lighting effect 1 + 2
     }
-    if r.remaining() >= 4 {
+    // nif.xml documents Environment Map Scale as present only when SLSF1
+    // Environment_Mapping (bit 7, 0x80) is set. The old unconditional read
+    // (whenever 4+ bytes remained) silently ate the FIRST float of a
+    // Hair_Tint shape's trailing tint colour (verified by raw-byte dump: a
+    // real hair/brow shader has exactly 12 bytes left at this point, all
+    // three forming a plausible RGB triple, only when this read is gated on
+    // the flag). Harmless for every material that isn't env-mapped: mesh.rs
+    // only ever consumes `env_map_scale` behind the same flag, so the stray
+    // 4 bytes it used to read here were never rendered.
+    let env_mapping = sf1 & 0x80 != 0;
+    if env_mapping && r.remaining() >= 4 {
         env_map_scale = r.read_f32_le()?;
     }
+    // Hair Tint Color: a plain trailing RGB, present only for a Hair_Tint
+    // shape (see the field doc). Gated on an EXACT match so a shader whose
+    // layout nif-header doesn't fully decode (e.g. Eye_Envmap, which leaves a
+    // different, non-12-byte remainder here) doesn't get a bogus colour —
+    // `NifFile::resolve_shader_hints` cross-checks the texture set afterward
+    // and clears this back to `None` for anything that slips through anyway.
+    let hair_tint_color = if r.remaining() == 12 {
+        Some(r.read_vec3()?)
+    } else {
+        None
+    };
 
     Ok(NifShaderBlock {
         block_type: type_name.to_string(),
@@ -995,6 +1016,7 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
         base_color: [1.0, 1.0, 1.0, 1.0],
         base_color_scale: 1.0,
         falloff: None,
+        hair_tint_color,
     })
 }
 
@@ -1039,6 +1061,7 @@ fn parse_effect_shader(type_name: &str, raw: &[u8]) -> NifShaderBlock {
         base_color: [1.0, 1.0, 1.0, 1.0],
         base_color_scale: 1.0,
         falloff: None,
+        hair_tint_color: None,
     };
     // Diagnostic: NIF_DUMP_SHADER=effect prints the raw body + the decode result
     // so the SSE field offsets can be verified against a real mesh.
