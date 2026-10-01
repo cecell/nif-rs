@@ -470,6 +470,24 @@ fn parse_particle_system(type_name: &str, raw: &[u8], strings: &[String]) -> Res
     })
 }
 
+/// Decode one component of a packed SSE vertex-record `ByteVector3` (Normal,
+/// Tangent) or a lone bitangent Y/Z byte: an UNSIGNED byte mapped to
+/// `[-1, 1]` as `b / 255 * 2 - 1` — the same mapping NifSkope's `ByteVector3`
+/// reader and its own bitangent Y/Z decode use (`gl/bsshape.cpp`, NifSkope,
+/// BSD-3-Clause, Copyright (c) 2005-2015 NIF File Format Library and Tools).
+/// Reading these bytes as SIGNED `i8 / 127` instead (the ported Python
+/// reference's convention, used here until 2026-10-01) is not a small
+/// precision error: every component's sign flips about the 0x80 midpoint
+/// (`+0.5` -> `-0.5`), so a stored normal comes back pointing roughly
+/// AWAY from its own triangle (measured on a FaceGen NIF's hair shape:
+/// mean dot with the winding normal -0.53 signed vs +0.99 unsigned). Because
+/// the flip is per-component and discontinuous at zero, neighbouring hair
+/// cards whose true normals straddle an axis got wildly different shading
+/// normals -- the hard, card-shaped dark blocks on every FaceGen hair render.
+fn unorm_byte(b: u8) -> f32 {
+    b as f32 / 255.0 * 2.0 - 1.0
+}
+
 fn parse_shape(
     type_name: &str,
     raw: &[u8],
@@ -496,6 +514,14 @@ fn parse_shape(
     let has_tangent = vf & 0x010 != 0;
     let has_color = vf & 0x020 != 0;
     let has_skinning = vf & 0x040 != 0;
+    // VF_EYEDATA (bit 8, 0x100): an extra per-vertex f32 (eye-tracking/env-map
+    // data) trailing the record, set on eye shapes specifically (verified:
+    // `FemaleEyesHumanIceBlue`'s vertex_desc is 0x55a vs a non-eye skinned
+    // shape's 0x45a — the ONLY bit difference is 0x100). Missing this shifted
+    // every field of every LATER vertex by 4 bytes, producing cascading
+    // garbage positions/normals/UVs (root cause of the FaceGen capture eye
+    // render defect: the eyeball's iris/pupil UV read as noise).
+    let has_eye_data = vf & 0x100 != 0;
 
     // SSE (bs_version >= 130) uses u32 for num_tris; LE uses u16.
     let num_tris = if bs_version >= 130 {
@@ -519,7 +545,21 @@ fn parse_shape(
     let mut tris: Vec<[u16; 3]> = Vec::new();
 
     if data_size > 0 && has_vertex {
-        for _ in 0..num_verts {
+        // The low nibble of `vertex_desc` is the file's own declared
+        // per-vertex byte count in 4-byte words (0 for some legacy/degenerate
+        // shapes, in which case there's no declared stride to self-correct
+        // against — the per-field reads below are the only source of truth).
+        // Re-seeking to it at the top of every vertex, rather than trusting
+        // the sum of the per-field reads to land exactly on the next vertex,
+        // means an unhandled future flag bit cascades a silent field-shift
+        // into just ONE vertex instead of every later one — the failure mode
+        // the missing VF_EYEDATA bit produced before `has_eye_data` was added.
+        let vertex_start = r.pos;
+        let stride = ((vertex_desc & 0xF) * 4) as usize;
+        for i in 0..num_verts {
+            if stride != 0 {
+                r.pos = vertex_start + i * stride;
+            }
             // Position x, y, z
             let vx = r.read_f32_le()?;
             let vy = r.read_f32_le()?;
@@ -542,27 +582,37 @@ fn parse_shape(
             }
 
             if has_normal {
-                let nx = r.read_u8()? as i8;
-                let ny = r.read_u8()? as i8;
-                let nz = r.read_u8()? as i8;
-                normals.push([nx as f32 / 127.0, ny as f32 / 127.0, nz as f32 / 127.0]);
+                let nx = r.read_u8()?;
+                let ny = r.read_u8()?;
+                let nz = r.read_u8()?;
+                normals.push([unorm_byte(nx), unorm_byte(ny), unorm_byte(nz)]);
                 // Bitangent Y (unsigned byte after normal)
                 let by_byte = r.read_u8()?;
                 if has_tangent {
-                    bitangents_y.push(by_byte as f32 / 255.0 * 2.0 - 1.0);
+                    bitangents_y.push(unorm_byte(by_byte));
                 }
             }
 
-            if has_tangent {
-                // Python reads tx,ty,tz as signed bytes and peeks the
-                // fourth byte (Bitangent Z) at pos+3 before advancing pos
-                // by 4. Mirror that exactly.
-                let tx = r.read_u8()? as i8;
-                let ty = r.read_u8()? as i8;
-                let tz = r.read_u8()? as i8;
+            // Gated on has_normal && has_tangent (nif.xml's 0x18 =
+            // VF_Normal|VF_Tangent condition for this field), not has_tangent
+            // alone: every real SSE BSVertexDesc sets both flags together, so
+            // this is a no-op in practice, but has_tangent-without-has_normal
+            // would otherwise push `tangents`/`bitangents_z` every vertex
+            // while `bitangents_y` above (nested inside the `has_normal`
+            // block) stayed empty — a length desync between the three
+            // bitangent components (harmless today only because the
+            // downstream combine at this function's end already requires all
+            // three to be the same length before zipping them).
+            if has_normal && has_tangent {
+                // Tangent (ByteVector3) then Bitangent Z — all unsigned
+                // bytes, see `unorm_byte` (NOT the Python reference's signed
+                // tangent read).
+                let tx = r.read_u8()?;
+                let ty = r.read_u8()?;
+                let tz = r.read_u8()?;
                 let bz_byte = r.read_u8()?;
-                tangents.push([tx as f32 / 127.0, ty as f32 / 127.0, tz as f32 / 127.0]);
-                bitangents_z.push(bz_byte as f32 / 255.0 * 2.0 - 1.0);
+                tangents.push([unorm_byte(tx), unorm_byte(ty), unorm_byte(tz)]);
+                bitangents_z.push(unorm_byte(bz_byte));
             }
 
             if has_color {
@@ -589,6 +639,10 @@ fn parse_shape(
                 let i3 = r.read_u8()?;
                 bone_weights_list.push([w0, w1, w2, w3]);
                 bone_indices_list.push([i0, i1, i2, i3]);
+            }
+
+            if has_eye_data {
+                r.advance(4)?; // Eye Data (f32), trails the per-vertex record.
             }
         }
 
@@ -972,9 +1026,31 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
     if r.remaining() >= 8 {
         r.advance(8)?; // lighting effect 1 + 2
     }
-    if r.remaining() >= 4 {
+    // nif.xml documents Environment Map Scale as present only when SLSF1
+    // Environment_Mapping (bit 7, 0x80) is set. The old unconditional read
+    // (whenever 4+ bytes remained) silently ate the FIRST float of a
+    // Hair_Tint shape's trailing tint colour (verified by raw-byte dump: a
+    // real hair/brow shader has exactly 12 bytes left at this point, all
+    // three forming a plausible RGB triple, only when this read is gated on
+    // the flag). Harmless for every material that isn't env-mapped: mesh.rs
+    // only ever consumes `env_map_scale` behind the same flag, so the stray
+    // 4 bytes it used to read here were never rendered.
+    let env_mapping = sf1 & 0x80 != 0;
+    if env_mapping && r.remaining() >= 4 {
         env_map_scale = r.read_f32_le()?;
     }
+    // Trailing tint colour: a plain trailing RGB, present for a Hair_Tint OR
+    // Skin_Tint shape (see the field doc — nif-header can't yet tell the two
+    // apart). Gated on an EXACT match so a shader whose layout nif-header
+    // doesn't fully decode (e.g. Eye_Envmap, which leaves a different,
+    // non-12-byte remainder here) doesn't get a bogus colour —
+    // `NifFile::resolve_shader_hints` cross-checks the texture set afterward
+    // and clears this back to `None` for anything that slips through anyway.
+    let trailing_tint_color = if r.remaining() == 12 {
+        Some(r.read_vec3()?)
+    } else {
+        None
+    };
 
     Ok(NifShaderBlock {
         block_type: type_name.to_string(),
@@ -995,6 +1071,7 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
         base_color: [1.0, 1.0, 1.0, 1.0],
         base_color_scale: 1.0,
         falloff: None,
+        trailing_tint_color,
     })
 }
 
@@ -1039,6 +1116,7 @@ fn parse_effect_shader(type_name: &str, raw: &[u8]) -> NifShaderBlock {
         base_color: [1.0, 1.0, 1.0, 1.0],
         base_color_scale: 1.0,
         falloff: None,
+        trailing_tint_color: None,
     };
     // Diagnostic: NIF_DUMP_SHADER=effect prints the raw body + the decode result
     // so the SSE field offsets can be verified against a real mesh.
@@ -1282,6 +1360,11 @@ fn parse_skin_partition(raw: &[u8]) -> Result<NifSkinPartitionBlock> {
     let has_sp_tangent = gvf & 0x010 != 0;
     let has_sp_color = gvf & 0x020 != 0;
     let has_sp_skinning = gvf & 0x040 != 0;
+    // VF_EYEDATA (bit 8) — see `parse_shape`'s identical flag for the root
+    // cause this closes: the SAME vertex-format word (and the SAME missing
+    // bit) governs the shared skin-partition global vertex block that eye
+    // shapes actually source their geometry from.
+    let has_sp_eye_data = gvf & 0x100 != 0;
 
     let mut sp_verts: Option<Vec<Vec3>> = None;
     let mut sp_normals: Option<Vec<Vec3>> = None;
@@ -1324,7 +1407,16 @@ fn parse_skin_partition(raw: &[u8]) -> Result<NifSkinPartitionBlock> {
         let mut gr = Br::new(&raw[..gend]);
         gr.pos = gstart;
 
-        for _ in 0..num_gverts {
+        for i in 0..num_gverts {
+            // Re-seek to the file-declared stride at the top of every vertex
+            // rather than trusting the sum of the per-field reads below to
+            // land exactly on the next vertex — an unhandled future flag bit
+            // would otherwise cascade a silent field-shift into every later
+            // vertex, the same way the missing VF_EYEDATA bit once did (see
+            // `has_sp_eye_data`'s doc). `gvert_size` is the file's own
+            // authoritative per-vertex byte count (`gdata_size / gvert_size
+            // == num_gverts`, already relied on above).
+            gr.pos = gstart + i * gvert_size;
             if has_sp_vert {
                 let vx = gr.read_f32_le()?;
                 let vy = gr.read_f32_le()?;
@@ -1347,29 +1439,29 @@ fn parse_skin_partition(raw: &[u8]) -> Result<NifSkinPartitionBlock> {
                 }
             }
             if has_sp_normal {
-                let nx = gr.read_u8()? as i8;
-                let ny = gr.read_u8()? as i8;
-                let nz = gr.read_u8()? as i8;
+                let nx = gr.read_u8()?;
+                let ny = gr.read_u8()?;
+                let nz = gr.read_u8()?;
                 if let Some(n) = sp_normals.as_mut() {
-                    n.push([nx as f32 / 127.0, ny as f32 / 127.0, nz as f32 / 127.0]);
+                    n.push([unorm_byte(nx), unorm_byte(ny), unorm_byte(nz)]);
                 }
                 let by_byte = gr.read_u8()?;
                 if has_sp_tangent {
-                    sp_by.push(by_byte as f32 / 255.0 * 2.0 - 1.0);
+                    sp_by.push(unorm_byte(by_byte));
                 }
             }
             if has_sp_tangent && !has_sp_vert {
                 // Tangent without position — skip four bytes of tangent.
                 gr.advance(4)?;
             } else if has_sp_tangent {
-                let tx = gr.read_u8()? as i8;
-                let ty = gr.read_u8()? as i8;
-                let tz = gr.read_u8()? as i8;
+                let tx = gr.read_u8()?;
+                let ty = gr.read_u8()?;
+                let tz = gr.read_u8()?;
                 let bz_byte = gr.read_u8()?;
                 if let Some(t) = sp_tangents.as_mut() {
-                    t.push([tx as f32 / 127.0, ty as f32 / 127.0, tz as f32 / 127.0]);
+                    t.push([unorm_byte(tx), unorm_byte(ty), unorm_byte(tz)]);
                 }
-                sp_bz.push(bz_byte as f32 / 255.0 * 2.0 - 1.0);
+                sp_bz.push(unorm_byte(bz_byte));
             }
             if has_sp_color {
                 gr.advance(4)?;
@@ -1389,6 +1481,10 @@ fn parse_skin_partition(raw: &[u8]) -> Result<NifSkinPartitionBlock> {
                 if let Some(bi) = sp_bone_indices.as_mut() {
                     bi.push([i0, i1, i2, i3]);
                 }
+            }
+
+            if has_sp_eye_data {
+                gr.advance(4)?; // Eye Data (f32), trails the per-vertex record.
             }
         }
     }
@@ -1669,5 +1765,291 @@ mod particle_system_tests {
         let s = parse_particle_system("NiParticleSystem", &raw, &[]).unwrap();
         assert_eq!(s.translation, [1.0, 2.0, 3.0]);
         assert_eq!(s.shader_ref, -1);
+    }
+}
+
+#[cfg(test)]
+mod shape_vertex_tests {
+    use super::{parse_shape, parse_skin_partition};
+
+    /// Three known fp16 bit patterns (exact — no rounding), used as vertex UVs
+    /// below: 0.25 = 0x3400, 0.5 = 0x3800, 0.75 = 0x3A00 (verified against
+    /// `half_to_f32`'s own decode formula by hand).
+    const F16_0_25: [u8; 2] = 0x3400u16.to_le_bytes();
+    const F16_0_50: [u8; 2] = 0x3800u16.to_le_bytes();
+    const F16_0_75: [u8; 2] = 0x3A00u16.to_le_bytes();
+
+    /// Shared `NiObjectNET` (12) + `NiAVObject` (60, identity transform) +
+    /// bounding sphere (16) + skin/shader/alpha refs (12) + `vertex_desc`
+    /// (8, `(vf << 44) | stride_words`) + num_tris (u32, SSE) + num_verts
+    /// (u16) + data_size (u32) header `parse_shape` expects before its own
+    /// per-vertex loop — 118 bytes total.
+    fn build_shape_header(vf: u32, stride_words: u32, num_verts: u16, data_size: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Name ref
+        b.extend_from_slice(&0u32.to_le_bytes()); // Num Extra Data List
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Controller ref
+        b.extend_from_slice(&14u32.to_le_bytes()); // NiAVObject flags
+        for c in [0.0f32, 0.0, 0.0] {
+            b.extend_from_slice(&c.to_le_bytes()); // Translation
+        }
+        for c in [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] {
+            b.extend_from_slice(&c.to_le_bytes()); // Rotation (identity)
+        }
+        b.extend_from_slice(&1.0f32.to_le_bytes()); // Scale
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Collision ref
+        b.extend_from_slice(&[0u8; 16]); // Bounding sphere
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Skin ref
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Shader ref
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Alpha ref
+        let vertex_desc = ((vf as u64) << 44) | (stride_words as u64 & 0xF);
+        b.extend_from_slice(&vertex_desc.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes()); // num_tris (SSE, u32) — 0
+        b.extend_from_slice(&num_verts.to_le_bytes());
+        b.extend_from_slice(&data_size.to_le_bytes());
+        b
+    }
+
+    /// VF_VERTEX|VF_UVS|VF_NORMAL|VF_EYEDATA (0x001|0x002|0x008|0x100 =
+    /// 0x10B) — same eye-data bit `has_eye_data` gates (see its doc at the
+    /// top of `parse_shape`) exercised end to end through the public entry
+    /// point, with NO declared stride (low nibble 0) so this specifically
+    /// pins the sequential eye-data `advance(4)` skip in isolation, not the
+    /// stride guard added alongside it (that's `stride_guard_recovers_...`
+    /// below). 2 vertices, 28 bytes each (pos 12 + pad 4 + uv 4 + normal 3 +
+    /// bitangent-Y-byte 1 + eye-data 4).
+    #[test]
+    fn eye_data_bit_does_not_desync_the_next_vertex() {
+        let mut raw = build_shape_header(0x10B, 0, 2, 56);
+        // Vertex 1.
+        raw.extend_from_slice(&1.0f32.to_le_bytes());
+        raw.extend_from_slice(&2.0f32.to_le_bytes());
+        raw.extend_from_slice(&3.0f32.to_le_bytes());
+        raw.extend_from_slice(&0.0f32.to_le_bytes()); // padding (no tangent)
+        raw.extend_from_slice(&F16_0_25); // U
+        raw.extend_from_slice(&F16_0_75); // V
+        raw.extend_from_slice(&[0xFF, 0x80, 0x80]); // normal (unorm bytes: +X)
+        raw.push(0); // bitangent-Y byte (unused, no tangent)
+        raw.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes()); // Eye Data (skipped)
+        // Vertex 2 — the one under test.
+        raw.extend_from_slice(&4.0f32.to_le_bytes());
+        raw.extend_from_slice(&5.0f32.to_le_bytes());
+        raw.extend_from_slice(&6.0f32.to_le_bytes());
+        raw.extend_from_slice(&0.0f32.to_le_bytes());
+        raw.extend_from_slice(&F16_0_50); // U
+        raw.extend_from_slice(&F16_0_50); // V
+        raw.extend_from_slice(&[0x80, 0xFF, 0x80]); // normal (unorm bytes: +Y)
+        raw.push(0);
+        raw.extend_from_slice(&0xCAFE_F00Du32.to_le_bytes()); // Eye Data (skipped)
+
+        let shape = parse_shape("BSTriShape", &raw, &[], 131).expect("parses");
+        assert_eq!(shape.verts, vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+        let uvs = shape.uvs.expect("uvs present");
+        assert_eq!(uvs.len(), 2);
+        assert!((uvs[1][0] - 0.5).abs() < 1e-6 && (uvs[1][1] - 0.5).abs() < 1e-6);
+        let normals = shape.normals.expect("normals present");
+        assert!((normals[1][1] - 1.0).abs() < 1e-6);
+        // Without `if has_eye_data { r.advance(4)?; }`, vertex 2 would start 4
+        // bytes early and read part of vertex 1's Eye Data / vertex 2's own
+        // position as its UV instead of the true F16_0_50/F16_0_50 pair —
+        // checked by temporarily deleting that `advance(4)?` call and
+        // re-running: `uvs[1]` decoded as garbage and this assertion failed.
+    }
+
+    /// Fix-list item 9: `VF_TANGENT` (0x010) set WITHOUT `VF_NORMAL` (0x008)
+    /// — not seen on a real SSE file (every shipped `BSVertexDesc` sets both
+    /// together), but nif.xml documents the Tangent/Bitangent-Z field's
+    /// presence condition as `vf & 0x18 == 0x18` (both bits), not
+    /// `VF_TANGENT` alone. Before this fix, `tangents` was populated purely
+    /// off `has_tangent`, so this synthetic record (no UV, no normal, no
+    /// colour, no skinning) would have produced a bogus tangent despite
+    /// never declaring a normal. MUST FAIL before the fix: with the old
+    /// `if has_tangent` gate, parsing this exact byte layout — position
+    /// (12 bytes) plus the bitangent-X padding slot (4 bytes, present
+    /// because `has_tangent`), 16 bytes total, matching `data_size` — would
+    /// then try to read 4 MORE (nonexistent) tangent bytes past the
+    /// declared `data_size`, which either errors (not what this test
+    /// checks) or, worse, if it happened to succeed by reading into
+    /// whatever follows in a larger real file, silently fabricates a
+    /// tangent. Gating on `has_normal && has_tangent` means those bytes are
+    /// correctly never read at all here.
+    #[test]
+    fn tangent_without_normal_is_not_read_as_tangent_data() {
+        const VF_VERTEX_AND_TANGENT: u32 = 0x001 | 0x010;
+        let mut raw = build_shape_header(VF_VERTEX_AND_TANGENT, 0, 1, 16);
+        raw.extend_from_slice(&1.0f32.to_le_bytes());
+        raw.extend_from_slice(&2.0f32.to_le_bytes());
+        raw.extend_from_slice(&3.0f32.to_le_bytes());
+        raw.extend_from_slice(&0.5f32.to_le_bytes()); // Bitangent X (has_tangent slot)
+
+        let shape = parse_shape("BSTriShape", &raw, &[], 131).expect("parses");
+        assert_eq!(shape.verts, vec![[1.0, 2.0, 3.0]]);
+        assert!(
+            shape.tangents.is_none(),
+            "VF_TANGENT without VF_NORMAL must not populate tangents, got {:?}",
+            shape.tangents
+        );
+    }
+
+    /// A per-vertex stride LARGER than the sum of every field this parser
+    /// knows how to read (the case an unmodeled future flag bit would
+    /// produce — see `parse_shape`'s `stride` doc). VF_VERTEX|VF_UVS only
+    /// (0x003): known fields sum to 20 bytes/vertex (pos 12 + pad 4 + uv 4),
+    /// but the file declares 24 (an extra, unmodeled 4-byte field after each
+    /// vertex — low nibble 6, i.e. `6 * 4 = 24`). Only the stride-guard
+    /// re-seek keeps vertex 2 aligned.
+    #[test]
+    fn stride_guard_recovers_from_an_unmodeled_trailing_field() {
+        let mut raw = build_shape_header(0x003, 6, 2, 48);
+        // Vertex 1 (24 real bytes: pos 12 + pad 4 + uv 4 + 4 unmodeled).
+        raw.extend_from_slice(&10.0f32.to_le_bytes());
+        raw.extend_from_slice(&20.0f32.to_le_bytes());
+        raw.extend_from_slice(&30.0f32.to_le_bytes());
+        raw.extend_from_slice(&0.0f32.to_le_bytes());
+        raw.extend_from_slice(&F16_0_25); // U
+        raw.extend_from_slice(&F16_0_75); // V
+        raw.extend_from_slice(&0xAAAA_AAAAu32.to_le_bytes()); // unmodeled field
+        // Vertex 2 — the one under test.
+        raw.extend_from_slice(&40.0f32.to_le_bytes());
+        raw.extend_from_slice(&50.0f32.to_le_bytes());
+        raw.extend_from_slice(&60.0f32.to_le_bytes());
+        raw.extend_from_slice(&0.0f32.to_le_bytes());
+        raw.extend_from_slice(&F16_0_50); // U
+        raw.extend_from_slice(&F16_0_50); // V
+        raw.extend_from_slice(&0xBBBB_BBBBu32.to_le_bytes()); // unmodeled field
+
+        let shape = parse_shape("BSTriShape", &raw, &[], 131).expect("parses");
+        assert_eq!(shape.verts, vec![[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]]);
+        let uvs = shape.uvs.expect("uvs present");
+        assert!(
+            (uvs[1][0] - 0.5).abs() < 1e-6 && (uvs[1][1] - 0.5).abs() < 1e-6,
+            "vertex 2's UV should be [0.5, 0.5], got {:?} — without the stride \
+             re-seek, sequential reads land 4 bytes early (inside the unmodeled \
+             field) and desync every field from here on",
+            uvs[1]
+        );
+    }
+
+    /// `parse_skin_partition`'s global vertex block header: num_partitions
+    /// (u32, 0) + gdata_size (u32) + gvert_size (u32) + gvert_desc (u64,
+    /// `(gvf << 44) | 0`) — 20 bytes before the global vertex data itself.
+    fn build_skin_partition_header(gvf: u32, gvert_size: u32, gdata_size: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&0u32.to_le_bytes()); // num_partitions
+        b.extend_from_slice(&gdata_size.to_le_bytes());
+        b.extend_from_slice(&gvert_size.to_le_bytes());
+        let gvert_desc = (gvf as u64) << 44;
+        b.extend_from_slice(&gvert_desc.to_le_bytes());
+        b
+    }
+
+    /// Stride-guard counterpart for `parse_skin_partition`: `gvert_size`
+    /// declares 24 bytes/vertex, but VF_VERTEX|VF_UVS alone (0x003) only
+    /// accounts for 20 (pos 12 + pad 4 + uv 4) — the extra 4 is an
+    /// unmodeled trailing field, exactly like the shape-level test above.
+    ///
+    /// `parse_skin_partition` has NO conditional fallback on this guard the
+    /// way `parse_shape` does (`gvert_size` is always a real file field
+    /// here, never legitimately absent) — it reseeks to
+    /// `gstart + i * gvert_size` at the top of EVERY iteration
+    /// unconditionally. That makes THIS test the load-bearing one for this
+    /// path, and makes `has_sp_eye_data`'s own `advance(4)` un-testable in
+    /// isolation: with the unconditional reseek in place, deleting that
+    /// `advance(4)` produces byte-for-byte identical output, because every
+    /// vertex's read position is re-derived from `gvert_size` regardless of
+    /// where the PREVIOUS vertex's reads left off (checked by hand: deleting
+    /// it and rerunning every test in this module left them all green). The
+    /// shape-level `eye_data_bit_does_not_desync_the_next_vertex` above still
+    /// pins that exact bug for `parse_shape`, where the stride guard has a
+    /// zero-stride fallback and so does NOT subsume it.
+    #[test]
+    fn skin_partition_stride_guard_recovers_from_an_unmodeled_trailing_field() {
+        let mut raw = build_skin_partition_header(0x003, 24, 48);
+        raw.extend_from_slice(&10.0f32.to_le_bytes());
+        raw.extend_from_slice(&20.0f32.to_le_bytes());
+        raw.extend_from_slice(&30.0f32.to_le_bytes());
+        raw.extend_from_slice(&0.0f32.to_le_bytes());
+        raw.extend_from_slice(&F16_0_25);
+        raw.extend_from_slice(&F16_0_75);
+        raw.extend_from_slice(&0xAAAA_AAAAu32.to_le_bytes());
+        raw.extend_from_slice(&40.0f32.to_le_bytes());
+        raw.extend_from_slice(&50.0f32.to_le_bytes());
+        raw.extend_from_slice(&60.0f32.to_le_bytes());
+        raw.extend_from_slice(&0.0f32.to_le_bytes());
+        raw.extend_from_slice(&F16_0_50);
+        raw.extend_from_slice(&F16_0_50);
+        raw.extend_from_slice(&0xBBBB_BBBBu32.to_le_bytes());
+
+        let sp = parse_skin_partition(&raw).expect("parses");
+        let verts = sp.verts.expect("verts present");
+        assert_eq!(verts, vec![[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]]);
+        let uvs = sp.uvs.expect("uvs present");
+        assert!(
+            (uvs[1][0] - 0.5).abs() < 1e-6 && (uvs[1][1] - 0.5).abs() < 1e-6,
+            "vertex 2's UV should be [0.5, 0.5], got {:?}",
+            uvs[1]
+        );
+    }
+
+    /// One VF_VERTEX|VF_UVS|VF_NORMAL|VF_TANGENT (0x01B) vertex record, 28
+    /// bytes: pos 12 + bitangent X f32 4 + uv 4 + normal 3 + bitangent-Y
+    /// byte 1 + tangent 3 + bitangent-Z byte 1. Normal = +X, tangent = +Y,
+    /// written as UNSIGNED `ByteVector3` bytes (0xFF = +1, 0x00 = -1, 0x80 =
+    /// ~0) the way Bethesda's exporter and NifSkope encode them.
+    fn unorm_normal_tangent_vertex() -> Vec<u8> {
+        let mut v = Vec::new();
+        for c in [1.0f32, 2.0, 3.0] {
+            v.extend_from_slice(&c.to_le_bytes());
+        }
+        v.extend_from_slice(&0.0f32.to_le_bytes()); // bitangent X
+        v.extend_from_slice(&F16_0_50);
+        v.extend_from_slice(&F16_0_50);
+        v.extend_from_slice(&[0xFF, 0x80, 0x00]); // normal: +1, ~0, -1
+        v.push(0x80); // bitangent Y
+        v.extend_from_slice(&[0x00, 0xFF, 0x80]); // tangent: -1, +1, ~0
+        v.push(0xFF); // bitangent Z
+        v
+    }
+
+    fn assert_unorm_decoded(normals: &[crate::Vec3], tangents: &[crate::Vec3]) {
+        let close = |a: crate::Vec3, b: crate::Vec3| (0..3).all(|k| (a[k] - b[k]).abs() < 0.01);
+        assert!(
+            close(normals[0], [1.0, 0.0, -1.0]),
+            "normal bytes [FF,80,00] must decode as unsigned (b/255*2-1) to \
+             ~[1,0,-1] -- the NifSkope ByteVector3 mapping; a signed i8/127 \
+             read gives ~[-0.008,-1,0], a vector pointing somewhere else \
+             entirely (the FaceGen hair dark-block bug). got {:?}",
+            normals[0]
+        );
+        assert!(
+            close(tangents[0], [-1.0, 1.0, 0.0]),
+            "tangent bytes [00,FF,80] must decode to ~[-1,1,0], got {:?}",
+            tangents[0]
+        );
+    }
+
+    /// Inline `BSTriShape` vertex data: Normal/Tangent are unsigned bytes.
+    #[test]
+    fn shape_normal_and_tangent_bytes_decode_unsigned() {
+        let mut raw = build_shape_header(0x01B, 7, 1, 28);
+        raw.extend_from_slice(&unorm_normal_tangent_vertex());
+        let shape = parse_shape("BSTriShape", &raw, &[], 131).expect("parses");
+        assert_unorm_decoded(
+            &shape.normals.expect("normals present"),
+            &shape.tangents.expect("tangents present"),
+        );
+    }
+
+    /// `NiSkinPartition` global vertex data (where a skinned SSE shape --
+    /// every FaceGen hair/brow/eye shape -- keeps its normals): same rule.
+    #[test]
+    fn skin_partition_normal_and_tangent_bytes_decode_unsigned() {
+        let mut raw = build_skin_partition_header(0x01B, 28, 28);
+        raw.extend_from_slice(&unorm_normal_tangent_vertex());
+        let sp = parse_skin_partition(&raw).expect("parses");
+        assert_unorm_decoded(
+            &sp.normals.expect("normals present"),
+            &sp.tangents.expect("tangents present"),
+        );
     }
 }
