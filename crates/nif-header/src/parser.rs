@@ -470,6 +470,24 @@ fn parse_particle_system(type_name: &str, raw: &[u8], strings: &[String]) -> Res
     })
 }
 
+/// Decode one component of a packed SSE vertex-record `ByteVector3` (Normal,
+/// Tangent) or a lone bitangent Y/Z byte: an UNSIGNED byte mapped to
+/// `[-1, 1]` as `b / 255 * 2 - 1` — the same mapping NifSkope's `ByteVector3`
+/// reader and its own bitangent Y/Z decode use (`gl/bsshape.cpp`, NifSkope,
+/// BSD-3-Clause, Copyright (c) 2005-2015 NIF File Format Library and Tools).
+/// Reading these bytes as SIGNED `i8 / 127` instead (the ported Python
+/// reference's convention, used here until 2026-10-01) is not a small
+/// precision error: every component's sign flips about the 0x80 midpoint
+/// (`+0.5` -> `-0.5`), so a stored normal comes back pointing roughly
+/// AWAY from its own triangle (measured on a FaceGen NIF's hair shape:
+/// mean dot with the winding normal -0.53 signed vs +0.99 unsigned). Because
+/// the flip is per-component and discontinuous at zero, neighbouring hair
+/// cards whose true normals straddle an axis got wildly different shading
+/// normals -- the hard, card-shaped dark blocks on every FaceGen hair render.
+fn unorm_byte(b: u8) -> f32 {
+    b as f32 / 255.0 * 2.0 - 1.0
+}
+
 fn parse_shape(
     type_name: &str,
     raw: &[u8],
@@ -564,27 +582,27 @@ fn parse_shape(
             }
 
             if has_normal {
-                let nx = r.read_u8()? as i8;
-                let ny = r.read_u8()? as i8;
-                let nz = r.read_u8()? as i8;
-                normals.push([nx as f32 / 127.0, ny as f32 / 127.0, nz as f32 / 127.0]);
+                let nx = r.read_u8()?;
+                let ny = r.read_u8()?;
+                let nz = r.read_u8()?;
+                normals.push([unorm_byte(nx), unorm_byte(ny), unorm_byte(nz)]);
                 // Bitangent Y (unsigned byte after normal)
                 let by_byte = r.read_u8()?;
                 if has_tangent {
-                    bitangents_y.push(by_byte as f32 / 255.0 * 2.0 - 1.0);
+                    bitangents_y.push(unorm_byte(by_byte));
                 }
             }
 
             if has_tangent {
-                // Python reads tx,ty,tz as signed bytes and peeks the
-                // fourth byte (Bitangent Z) at pos+3 before advancing pos
-                // by 4. Mirror that exactly.
-                let tx = r.read_u8()? as i8;
-                let ty = r.read_u8()? as i8;
-                let tz = r.read_u8()? as i8;
+                // Tangent (ByteVector3) then Bitangent Z — all unsigned
+                // bytes, see `unorm_byte` (NOT the Python reference's signed
+                // tangent read).
+                let tx = r.read_u8()?;
+                let ty = r.read_u8()?;
+                let tz = r.read_u8()?;
                 let bz_byte = r.read_u8()?;
-                tangents.push([tx as f32 / 127.0, ty as f32 / 127.0, tz as f32 / 127.0]);
-                bitangents_z.push(bz_byte as f32 / 255.0 * 2.0 - 1.0);
+                tangents.push([unorm_byte(tx), unorm_byte(ty), unorm_byte(tz)]);
+                bitangents_z.push(unorm_byte(bz_byte));
             }
 
             if has_color {
@@ -1411,29 +1429,29 @@ fn parse_skin_partition(raw: &[u8]) -> Result<NifSkinPartitionBlock> {
                 }
             }
             if has_sp_normal {
-                let nx = gr.read_u8()? as i8;
-                let ny = gr.read_u8()? as i8;
-                let nz = gr.read_u8()? as i8;
+                let nx = gr.read_u8()?;
+                let ny = gr.read_u8()?;
+                let nz = gr.read_u8()?;
                 if let Some(n) = sp_normals.as_mut() {
-                    n.push([nx as f32 / 127.0, ny as f32 / 127.0, nz as f32 / 127.0]);
+                    n.push([unorm_byte(nx), unorm_byte(ny), unorm_byte(nz)]);
                 }
                 let by_byte = gr.read_u8()?;
                 if has_sp_tangent {
-                    sp_by.push(by_byte as f32 / 255.0 * 2.0 - 1.0);
+                    sp_by.push(unorm_byte(by_byte));
                 }
             }
             if has_sp_tangent && !has_sp_vert {
                 // Tangent without position — skip four bytes of tangent.
                 gr.advance(4)?;
             } else if has_sp_tangent {
-                let tx = gr.read_u8()? as i8;
-                let ty = gr.read_u8()? as i8;
-                let tz = gr.read_u8()? as i8;
+                let tx = gr.read_u8()?;
+                let ty = gr.read_u8()?;
+                let tz = gr.read_u8()?;
                 let bz_byte = gr.read_u8()?;
                 if let Some(t) = sp_tangents.as_mut() {
-                    t.push([tx as f32 / 127.0, ty as f32 / 127.0, tz as f32 / 127.0]);
+                    t.push([unorm_byte(tx), unorm_byte(ty), unorm_byte(tz)]);
                 }
-                sp_bz.push(bz_byte as f32 / 255.0 * 2.0 - 1.0);
+                sp_bz.push(unorm_byte(bz_byte));
             }
             if has_sp_color {
                 gr.advance(4)?;
@@ -1800,7 +1818,7 @@ mod shape_vertex_tests {
         raw.extend_from_slice(&0.0f32.to_le_bytes()); // padding (no tangent)
         raw.extend_from_slice(&F16_0_25); // U
         raw.extend_from_slice(&F16_0_75); // V
-        raw.extend_from_slice(&[127i8 as u8, 0, 0]); // normal
+        raw.extend_from_slice(&[0xFF, 0x80, 0x80]); // normal (unorm bytes: +X)
         raw.push(0); // bitangent-Y byte (unused, no tangent)
         raw.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes()); // Eye Data (skipped)
         // Vertex 2 — the one under test.
@@ -1810,7 +1828,7 @@ mod shape_vertex_tests {
         raw.extend_from_slice(&0.0f32.to_le_bytes());
         raw.extend_from_slice(&F16_0_50); // U
         raw.extend_from_slice(&F16_0_50); // V
-        raw.extend_from_slice(&[0, 127i8 as u8, 0]); // normal
+        raw.extend_from_slice(&[0x80, 0xFF, 0x80]); // normal (unorm bytes: +Y)
         raw.push(0);
         raw.extend_from_slice(&0xCAFE_F00Du32.to_le_bytes()); // Eye Data (skipped)
 
@@ -1925,6 +1943,68 @@ mod shape_vertex_tests {
             (uvs[1][0] - 0.5).abs() < 1e-6 && (uvs[1][1] - 0.5).abs() < 1e-6,
             "vertex 2's UV should be [0.5, 0.5], got {:?}",
             uvs[1]
+        );
+    }
+
+    /// One VF_VERTEX|VF_UVS|VF_NORMAL|VF_TANGENT (0x01B) vertex record, 28
+    /// bytes: pos 12 + bitangent X f32 4 + uv 4 + normal 3 + bitangent-Y
+    /// byte 1 + tangent 3 + bitangent-Z byte 1. Normal = +X, tangent = +Y,
+    /// written as UNSIGNED `ByteVector3` bytes (0xFF = +1, 0x00 = -1, 0x80 =
+    /// ~0) the way Bethesda's exporter and NifSkope encode them.
+    fn unorm_normal_tangent_vertex() -> Vec<u8> {
+        let mut v = Vec::new();
+        for c in [1.0f32, 2.0, 3.0] {
+            v.extend_from_slice(&c.to_le_bytes());
+        }
+        v.extend_from_slice(&0.0f32.to_le_bytes()); // bitangent X
+        v.extend_from_slice(&F16_0_50);
+        v.extend_from_slice(&F16_0_50);
+        v.extend_from_slice(&[0xFF, 0x80, 0x00]); // normal: +1, ~0, -1
+        v.push(0x80); // bitangent Y
+        v.extend_from_slice(&[0x00, 0xFF, 0x80]); // tangent: -1, +1, ~0
+        v.push(0xFF); // bitangent Z
+        v
+    }
+
+    fn assert_unorm_decoded(normals: &[crate::Vec3], tangents: &[crate::Vec3]) {
+        let close = |a: crate::Vec3, b: crate::Vec3| (0..3).all(|k| (a[k] - b[k]).abs() < 0.01);
+        assert!(
+            close(normals[0], [1.0, 0.0, -1.0]),
+            "normal bytes [FF,80,00] must decode as unsigned (b/255*2-1) to \
+             ~[1,0,-1] -- the NifSkope ByteVector3 mapping; a signed i8/127 \
+             read gives ~[-0.008,-1,0], a vector pointing somewhere else \
+             entirely (the FaceGen hair dark-block bug). got {:?}",
+            normals[0]
+        );
+        assert!(
+            close(tangents[0], [-1.0, 1.0, 0.0]),
+            "tangent bytes [00,FF,80] must decode to ~[-1,1,0], got {:?}",
+            tangents[0]
+        );
+    }
+
+    /// Inline `BSTriShape` vertex data: Normal/Tangent are unsigned bytes.
+    #[test]
+    fn shape_normal_and_tangent_bytes_decode_unsigned() {
+        let mut raw = build_shape_header(0x01B, 7, 1, 28);
+        raw.extend_from_slice(&unorm_normal_tangent_vertex());
+        let shape = parse_shape("BSTriShape", &raw, &[], 131).expect("parses");
+        assert_unorm_decoded(
+            &shape.normals.expect("normals present"),
+            &shape.tangents.expect("tangents present"),
+        );
+    }
+
+    /// `NiSkinPartition` global vertex data (where a skinned SSE shape --
+    /// every FaceGen hair/brow/eye shape -- keeps its normals): same rule.
+    #[test]
+    fn skin_partition_normal_and_tangent_bytes_decode_unsigned() {
+        let mut raw = build_skin_partition_header(0x01B, 28, 28);
+        raw.extend_from_slice(&unorm_normal_tangent_vertex());
+        let sp = parse_skin_partition(&raw).expect("parses");
+        assert_unorm_decoded(
+            &sp.normals.expect("normals present"),
+            &sp.tangents.expect("tangents present"),
         );
     }
 }
