@@ -593,7 +593,17 @@ fn parse_shape(
                 }
             }
 
-            if has_tangent {
+            // Gated on has_normal && has_tangent (nif.xml's 0x18 =
+            // VF_Normal|VF_Tangent condition for this field), not has_tangent
+            // alone: every real SSE BSVertexDesc sets both flags together, so
+            // this is a no-op in practice, but has_tangent-without-has_normal
+            // would otherwise push `tangents`/`bitangents_z` every vertex
+            // while `bitangents_y` above (nested inside the `has_normal`
+            // block) stayed empty — a length desync between the three
+            // bitangent components (harmless today only because the
+            // downstream combine at this function's end already requires all
+            // three to be the same length before zipping them).
+            if has_normal && has_tangent {
                 // Tangent (ByteVector3) then Bitangent Z — all unsigned
                 // bytes, see `unorm_byte` (NOT the Python reference's signed
                 // tangent read).
@@ -1844,6 +1854,41 @@ mod shape_vertex_tests {
         // position as its UV instead of the true F16_0_50/F16_0_50 pair —
         // checked by temporarily deleting that `advance(4)?` call and
         // re-running: `uvs[1]` decoded as garbage and this assertion failed.
+    }
+
+    /// Fix-list item 9: `VF_TANGENT` (0x010) set WITHOUT `VF_NORMAL` (0x008)
+    /// — not seen on a real SSE file (every shipped `BSVertexDesc` sets both
+    /// together), but nif.xml documents the Tangent/Bitangent-Z field's
+    /// presence condition as `vf & 0x18 == 0x18` (both bits), not
+    /// `VF_TANGENT` alone. Before this fix, `tangents` was populated purely
+    /// off `has_tangent`, so this synthetic record (no UV, no normal, no
+    /// colour, no skinning) would have produced a bogus tangent despite
+    /// never declaring a normal. MUST FAIL before the fix: with the old
+    /// `if has_tangent` gate, parsing this exact byte layout — position
+    /// (12 bytes) plus the bitangent-X padding slot (4 bytes, present
+    /// because `has_tangent`), 16 bytes total, matching `data_size` — would
+    /// then try to read 4 MORE (nonexistent) tangent bytes past the
+    /// declared `data_size`, which either errors (not what this test
+    /// checks) or, worse, if it happened to succeed by reading into
+    /// whatever follows in a larger real file, silently fabricates a
+    /// tangent. Gating on `has_normal && has_tangent` means those bytes are
+    /// correctly never read at all here.
+    #[test]
+    fn tangent_without_normal_is_not_read_as_tangent_data() {
+        const VF_VERTEX_AND_TANGENT: u32 = 0x001 | 0x010;
+        let mut raw = build_shape_header(VF_VERTEX_AND_TANGENT, 0, 1, 16);
+        raw.extend_from_slice(&1.0f32.to_le_bytes());
+        raw.extend_from_slice(&2.0f32.to_le_bytes());
+        raw.extend_from_slice(&3.0f32.to_le_bytes());
+        raw.extend_from_slice(&0.5f32.to_le_bytes()); // Bitangent X (has_tangent slot)
+
+        let shape = parse_shape("BSTriShape", &raw, &[], 131).expect("parses");
+        assert_eq!(shape.verts, vec![[1.0, 2.0, 3.0]]);
+        assert!(
+            shape.tangents.is_none(),
+            "VF_TANGENT without VF_NORMAL must not populate tangents, got {:?}",
+            shape.tangents
+        );
     }
 
     /// A per-vertex stride LARGER than the sum of every field this parser
