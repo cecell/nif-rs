@@ -40,9 +40,9 @@ mod parser;
 #[allow(deprecated)]
 pub use blocks::SHADER_TYPE_HAIR_TINT;
 pub use blocks::{
-    Mat3, NifBlock, NifNodeBlock, NifShaderBlock, NifShapeBlock, NifSkinDataBlock,
+    Mat3, NIF_HIDDEN_BIT, NifBlock, NifNodeBlock, NifShaderBlock, NifShapeBlock, NifSkinDataBlock,
     NifSkinInstanceBlock, NifSkinPartitionBlock, NifTextureSetBlock, Rgba, SHADER_TYPE_FACE_TINT,
-    SHADER_TYPE_TRAILING_TINT, SkinTransform, Vec3,
+    SHADER_TYPE_TRAILING_TINT, SkinTransform, Vec3, is_hidden_flag,
 };
 pub use compat::{
     LE_ONLY_BLOCK_TYPES, NifCompat, NifEngine, SSE_ONLY_BLOCK_TYPES, check_compat, format_version,

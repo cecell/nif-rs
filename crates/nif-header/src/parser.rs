@@ -300,14 +300,18 @@ fn parse_niobject_net(r: &mut Br<'_>, strings: &[String]) -> Result<String> {
     Ok(resolve_string(strings, name_idx))
 }
 
-/// Read the `NiAVObject` prefix: flags + transform + collision ref.
-fn parse_niavobject(r: &mut Br<'_>) -> Result<(Vec3, Mat3, f32)> {
-    r.advance(4)?; // flags (uint32 for bs_version > 26)
+/// Read the `NiAVObject` prefix: flags + transform + collision ref. The
+/// Flags field itself is a `ushort` (bit 0 = Hidden — see
+/// [`crate::NIF_HIDDEN_BIT`]); Bethesda streams pad it to 4 bytes, so the
+/// trailing 2 bytes are discarded.
+fn parse_niavobject(r: &mut Br<'_>) -> Result<(u16, Vec3, Mat3, f32)> {
+    let flags = r.read_u16_le()?;
+    r.advance(2)?; // flags padding (uint32-aligned for bs_version > 26)
     let translation = r.read_vec3()?;
     let rotation = r.read_mat3()?;
     let scale = r.read_f32_le()?;
     r.advance(4)?; // collision object ref
-    Ok((translation, rotation, scale))
+    Ok((flags, translation, rotation, scale))
 }
 
 /// Dispatch a single block body to the right sub-parser based on its
@@ -412,7 +416,7 @@ fn is_skin_instance_type(t: &str) -> bool {
 fn parse_node(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifNodeBlock> {
     let mut r = Br::new(raw);
     let name = parse_niobject_net(&mut r, strings)?;
-    let (translation, rotation, scale) = parse_niavobject(&mut r)?;
+    let (flags, translation, rotation, scale) = parse_niavobject(&mut r)?;
     let num_children = r.read_u32_le()? as usize;
     let mut children = Vec::with_capacity(num_children);
     for _ in 0..num_children {
@@ -426,6 +430,7 @@ fn parse_node(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifNode
         rotation,
         scale,
         children,
+        flags,
     })
 }
 
@@ -439,7 +444,7 @@ fn parse_node(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifNode
 fn parse_particle_system(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifShapeBlock> {
     let mut r = Br::new(raw);
     let name = parse_niobject_net(&mut r, strings)?;
-    let (translation, rotation, scale) = parse_niavobject(&mut r)?;
+    let (flags, translation, rotation, scale) = parse_niavobject(&mut r)?;
     let (mut skin_ref, mut shader_ref, mut alpha_ref) = (-1i32, -1i32, -1i32);
     // Bounding sphere (16) + skin ref + shader ref + alpha ref, defensively.
     if r.remaining() >= 16 + 12 {
@@ -467,6 +472,7 @@ fn parse_particle_system(type_name: &str, raw: &[u8], strings: &[String]) -> Res
         bone_weights: None,
         bone_indices: None,
         data_ref: -1,
+        flags,
     })
 }
 
@@ -496,7 +502,7 @@ fn parse_shape(
 ) -> Result<NifShapeBlock> {
     let mut r = Br::new(raw);
     let name = parse_niobject_net(&mut r, strings)?;
-    let (translation, rotation, scale) = parse_niavobject(&mut r)?;
+    let (flags, translation, rotation, scale) = parse_niavobject(&mut r)?;
 
     // Bounding sphere (center + radius) = 16 bytes
     r.advance(16)?;
@@ -724,6 +730,7 @@ fn parse_shape(
             Some(bone_indices_list)
         },
         data_ref: -1,
+        flags,
     })
 }
 
@@ -735,7 +742,7 @@ fn parse_shape(
 fn parse_ni_tri_shape(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifShapeBlock> {
     let mut r = Br::new(raw);
     let name = parse_niobject_net(&mut r, strings)?;
-    let (translation, rotation, scale) = parse_niavobject(&mut r)?;
+    let (flags, translation, rotation, scale) = parse_niavobject(&mut r)?;
 
     // NiGeometry (SSE, non-particle): Data ref, Skin Instance ref, MaterialData,
     // Shader Property ref, Alpha Property ref.
@@ -770,6 +777,7 @@ fn parse_ni_tri_shape(type_name: &str, raw: &[u8], strings: &[String]) -> Result
         bone_weights: None,
         bone_indices: None,
         data_ref,
+        flags,
     })
 }
 
@@ -877,6 +885,10 @@ fn bare_geom_shape(type_name: &str, g: GeomData, tris: Vec<[u16; 3]>) -> NifShap
         bone_weights: None,
         bone_indices: None,
         data_ref: -1,
+        // A bare `NiTriShapeData`/`NiTriStripsData` has no `NiAVObject`
+        // prefix of its own — the owning `NiTriShape`'s flags are what
+        // matters (see `NifShapeBlock::flags`'s doc).
+        flags: 0,
     }
 }
 
@@ -2051,5 +2063,93 @@ mod shape_vertex_tests {
             &sp.normals.expect("normals present"),
             &sp.tangents.expect("tangents present"),
         );
+    }
+}
+
+/// `NiAVObject` Flags round-trip (bit 0 = Hidden, [`crate::NIF_HIDDEN_BIT`])
+/// through every block type with its own `NiAVObject` prefix — the
+/// render-view hidden-shape skip (mesh.rs) is only correct if these values
+/// actually make it out of the parser rather than being discarded by
+/// `parse_niavobject`'s `advance(4)` (the pre-fix behaviour).
+#[cfg(test)]
+mod avobject_flags_tests {
+    use super::{parse_ni_tri_shape, parse_node, parse_particle_system, parse_shape};
+    use crate::{NIF_HIDDEN_BIT, is_hidden_flag};
+
+    /// `NiObjectNET` (12 bytes: name ref, 0 extra-data, controller ref) +
+    /// `NiAVObject` (flags as a 4-byte-aligned u16 + translation + identity
+    /// rotation + scale + collision ref).
+    fn niobject_net_and_avobject(flags: u16) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Name ref
+        b.extend_from_slice(&0u32.to_le_bytes()); // Num Extra Data List
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Controller ref
+        b.extend_from_slice(&(flags as u32).to_le_bytes()); // NiAVObject flags (+ padding)
+        for c in [1.0f32, 2.0, 3.0] {
+            b.extend_from_slice(&c.to_le_bytes()); // Translation
+        }
+        for c in [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] {
+            b.extend_from_slice(&c.to_le_bytes()); // Rotation (identity)
+        }
+        b.extend_from_slice(&1.0f32.to_le_bytes()); // Scale
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // Collision ref
+        b
+    }
+
+    #[test]
+    fn node_flags_are_not_discarded() {
+        let mut raw = niobject_net_and_avobject(NIF_HIDDEN_BIT);
+        raw.extend_from_slice(&0u32.to_le_bytes()); // Num children = 0
+        let node = parse_node("NiNode", &raw, &[]).expect("parses");
+        assert_eq!(node.flags, NIF_HIDDEN_BIT);
+        assert!(is_hidden_flag(node.flags));
+
+        let mut visible_raw = niobject_net_and_avobject(0);
+        visible_raw.extend_from_slice(&0u32.to_le_bytes());
+        let visible = parse_node("NiNode", &visible_raw, &[]).expect("parses");
+        assert!(
+            !is_hidden_flag(visible.flags),
+            "a node with no flags set must not read as hidden"
+        );
+    }
+
+    #[test]
+    fn particle_system_flags_are_not_discarded() {
+        let mut raw = niobject_net_and_avobject(NIF_HIDDEN_BIT);
+        raw.extend_from_slice(&[0u8; 16]); // Bounding sphere
+        raw.extend_from_slice(&(-1i32).to_le_bytes()); // Skin ref
+        raw.extend_from_slice(&(-1i32).to_le_bytes()); // Shader ref
+        raw.extend_from_slice(&(-1i32).to_le_bytes()); // Alpha ref
+        let s = parse_particle_system("NiParticleSystem", &raw, &[]).expect("parses");
+        assert!(is_hidden_flag(s.flags));
+    }
+
+    #[test]
+    fn bstrishape_flags_are_not_discarded() {
+        let mut raw = niobject_net_and_avobject(NIF_HIDDEN_BIT);
+        raw.extend_from_slice(&[0u8; 16]); // Bounding sphere
+        raw.extend_from_slice(&(-1i32).to_le_bytes()); // Skin ref
+        raw.extend_from_slice(&(-1i32).to_le_bytes()); // Shader ref
+        raw.extend_from_slice(&(-1i32).to_le_bytes()); // Alpha ref
+        raw.extend_from_slice(&0u64.to_le_bytes()); // vertex_desc: VF=0, 0 verts
+        raw.extend_from_slice(&0u32.to_le_bytes()); // num_tris (SSE, u32)
+        raw.extend_from_slice(&0u16.to_le_bytes()); // num_verts
+        raw.extend_from_slice(&0u32.to_le_bytes()); // data_size
+        let shape = parse_shape("BSTriShape", &raw, &[], 131).expect("parses");
+        assert!(is_hidden_flag(shape.flags));
+    }
+
+    #[test]
+    fn old_nitrishape_flags_are_not_discarded() {
+        let mut raw = niobject_net_and_avobject(NIF_HIDDEN_BIT);
+        raw.extend_from_slice(&(-1i32).to_le_bytes()); // Data ref
+        raw.extend_from_slice(&(-1i32).to_le_bytes()); // Skin ref
+        raw.extend_from_slice(&0u32.to_le_bytes()); // num_materials = 0
+        raw.extend_from_slice(&(-1i32).to_le_bytes()); // active material
+        raw.push(0); // material needs update (bool)
+        raw.extend_from_slice(&(-1i32).to_le_bytes()); // Shader ref
+        raw.extend_from_slice(&(-1i32).to_le_bytes()); // Alpha ref
+        let shape = parse_ni_tri_shape("NiTriShape", &raw, &[]).expect("parses");
+        assert!(is_hidden_flag(shape.flags));
     }
 }
