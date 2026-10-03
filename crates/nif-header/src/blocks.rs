@@ -82,6 +82,23 @@ pub struct NifNodeBlock {
     pub scale: f32,
     /// Indices into [`crate::NifFile::blocks`] of the child blocks.
     pub children: Vec<i32>,
+    /// `NiAVObject` Flags (see [`NIF_HIDDEN_BIT`]) — bit 0 marks this node,
+    /// and (per NifSkope's `Node::isHidden`, `gl/glnode.cpp`) every one of
+    /// its descendants, hidden. 0 for any block type this parser doesn't
+    /// decode via [`crate::parser`]'s `parse_niavobject`.
+    pub flags: u16,
+}
+
+/// `NiAVObject` Flags bit 0 — "Hidden" (NifSkope `gl/glnode.cpp`,
+/// `NodeState::hidden`/`flags.node.hidden`). The game, and NifSkope with its
+/// "Show Hidden" toggle off, never draw a shape with this bit set, nor any
+/// shape under a `NiNode` with this bit set. See [`NifShapeBlock::flags`] /
+/// [`NifNodeBlock::flags`].
+pub const NIF_HIDDEN_BIT: u16 = 0x1;
+
+/// Whether `flags` has the Hidden bit ([`NIF_HIDDEN_BIT`]) set.
+pub fn is_hidden_flag(flags: u16) -> bool {
+    flags & NIF_HIDDEN_BIT != 0
 }
 
 /// `BSTriShape` / `BSDynamicTriShape` / `BSMeshLODTriShape` — geometry block.
@@ -126,6 +143,12 @@ pub struct NifShapeBlock {
     /// referenced block rather than inline. `-1` for `BSTriShape` (inline geom).
     /// Resolved into `verts`/`tris`/… by `NifFile::resolve_tri_shape_data`.
     pub data_ref: i32,
+    /// `NiAVObject` Flags — see [`NifNodeBlock::flags`]'s doc and
+    /// [`NIF_HIDDEN_BIT`]. 0 for a bare geometry-data block (e.g.
+    /// `NiTriShapeData`, built by `bare_geom_shape`), which has no
+    /// `NiAVObject` prefix of its own — its OWNING `NiTriShape` block
+    /// carries the real flags instead.
+    pub flags: u16,
 }
 
 /// Well-known `BSLightingShaderPropertyShaderType` enum values (NifSkope),
