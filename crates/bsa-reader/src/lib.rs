@@ -214,7 +214,12 @@ fn decompress(data: &[u8], version: u32) -> anyhow::Result<Vec<u8>> {
 /// entry's on-disk block size (the size field from its file record, toggle
 /// bit masked off) -- *not* its true uncompressed size -- until resolved by
 /// [`BsaDirectory::resolve_compressed_sizes`]. Uncompressed entries are exact
-/// from parsing alone (`packed_size` is `0`, as in [`BsaArchive`]).
+/// from parsing alone (`packed_size` is `0`, as in [`BsaArchive`]) **only**
+/// when the archive does not embed file names (header flag `0x100`); when it
+/// does, every block -- including uncompressed ones -- starts with a name
+/// bstring that the stored size also covers, so an uncompressed entry's
+/// `size` is likewise inflated by `1 + name_len` until
+/// [`BsaDirectory::resolve_compressed_sizes`] corrects it.
 #[derive(Debug, Clone)]
 pub struct BsaDirectory {
     /// BSA version (104 or 105).
@@ -258,15 +263,22 @@ impl BsaDirectory {
     /// Resolve the true uncompressed `size` and on-disk `packed_size` for as
     /// many compressed entries as this forward-only stream allows, by reading
     /// forward through the data blocks -- still without [`std::io::Seek`].
+    /// When `FLAG_EMBED_FILE_NAMES` is set, this also corrects *uncompressed*
+    /// entries' `size`: their on-disk block is prefixed with the same 1-byte
+    /// length + name bstring, which the stored file-record size covers, so
+    /// without this correction `size` (and anything that reads `size` bytes
+    /// of data from `offset`) would be inflated by `1 + name_len`.
     ///
     /// `r` must continue the exact same byte stream `self` was parsed from,
     /// positioned at `self.bytes_consumed` (i.e. wherever [`parse_directory`]
-    /// left off). Compressed entries are visited in ascending `offset` order.
-    /// For each one this discards forward to its block (only as far as the
-    /// *next* block's offset -- the remainder of a block's payload is never
-    /// read, so a truncated final block still resolves from its 4-byte
-    /// header alone, and nothing is read past the last header visited),
-    /// skips the embedded file name when `FLAG_EMBED_FILE_NAMES` is set, and
+    /// left off). Entries needing resolution -- every compressed entry, plus
+    /// every uncompressed entry too when names are embedded -- are visited in
+    /// ascending `offset` order. For each one this discards forward to its
+    /// block (only as far as the *next* visited block's offset -- the
+    /// remainder of a block's payload is never read, so a truncated final
+    /// block still resolves from its header alone, and nothing is read past
+    /// the last header visited), skips the embedded file name when
+    /// `FLAG_EMBED_FILE_NAMES` is set, and -- for a compressed entry only --
     /// reads the 4-byte original-size header.
     ///
     /// Two entries that declare the *same* offset (sharing one physical data
@@ -286,18 +298,27 @@ impl BsaDirectory {
     /// resolved yet (e.g. inside the directory itself) is treated the same
     /// way.
     ///
-    /// Returns the number of compressed entries left unresolved this way.
+    /// Returns the number of entries left unresolved this way (a compressed
+    /// entry whose true size couldn't be read, or -- when names are embedded
+    /// -- an uncompressed entry whose name-prefix length couldn't be read).
     /// A real I/O error (including EOF) while discarding forward to reach a
     /// later block's offset is still propagated as an error.
     ///
-    /// On return the stream is positioned just past the last compressed
-    /// block header visited (not necessarily the end of the file, since
-    /// uncompressed entries' blocks are never visited here).
+    /// On return the stream is positioned just past the last block header
+    /// visited (not necessarily the end of the file: an uncompressed entry's
+    /// block is visited only far enough to read its name-prefix length when
+    /// `FLAG_EMBED_FILE_NAMES` is set, and not at all otherwise).
     pub fn resolve_compressed_sizes<R: Read + ?Sized>(&mut self, r: &mut R) -> Result<usize> {
         let embed_file_names = self.embed_file_names();
 
+        // Every compressed entry needs its true size read from its block's
+        // header. When names are embedded, every uncompressed entry also
+        // needs visiting, to strip the name-prefix length out of its stored
+        // size -- otherwise its block is never touched here, since an
+        // uncompressed entry with no embedded name needs no correction at
+        // all (parse_directory's stored size is already exact).
         let mut order: Vec<usize> = (0..self.entries.len())
-            .filter(|&i| self.entries[i].compressed)
+            .filter(|&i| self.entries[i].compressed || embed_file_names)
             .collect();
         order.sort_by_key(|&i| self.entries[i].offset);
 
@@ -307,6 +328,7 @@ impl BsaDirectory {
 
         for idx in order {
             let offset = self.entries[idx].offset;
+            let compressed = self.entries[idx].compressed;
 
             if let Some((prev_offset, prev_size, prev_packed, _)) = prev_block
                 && offset == prev_offset
@@ -355,13 +377,28 @@ impl BsaDirectory {
                 pos += 1 + name_len;
                 remaining = remaining.saturating_sub(1 + name_len);
             }
-            let original_size = read_u32(r)? as u64;
-            pos += 4;
-            remaining = remaining.saturating_sub(4);
 
-            self.entries[idx].packed_size = remaining;
-            self.entries[idx].size = original_size;
-            prev_block = Some((offset, original_size, remaining, offset + stored_block_size));
+            if compressed {
+                let original_size = read_u32(r)? as u64;
+                pos += 4;
+                remaining = remaining.saturating_sub(4);
+
+                self.entries[idx].packed_size = remaining;
+                self.entries[idx].size = original_size;
+            } else {
+                // No 4-byte original-size header on an uncompressed block --
+                // `remaining` (the stored size with the name prefix, if any,
+                // already stripped) is the true data length.
+                self.entries[idx].packed_size = 0;
+                self.entries[idx].size = remaining;
+            }
+
+            prev_block = Some((
+                offset,
+                self.entries[idx].size,
+                self.entries[idx].packed_size,
+                offset + stored_block_size,
+            ));
         }
         Ok(unresolved)
     }
@@ -565,8 +602,10 @@ pub fn parse_directory<R: Read + ?Sized>(r: &mut R) -> Result<BsaDirectory> {
     })
 }
 
-/// Parse a BSA directory and resolve every compressed entry's true size in
-/// one call, over a single forward-only stream.
+/// Parse a BSA directory and resolve every entry's true size in one call,
+/// over a single forward-only stream -- every compressed entry, plus every
+/// uncompressed entry too when the archive embeds file names (header flag
+/// `0x100`).
 ///
 /// Equivalent to calling [`parse_directory`] followed by
 /// [`BsaDirectory::resolve_compressed_sizes`] on the *same* reader -- which
@@ -577,8 +616,8 @@ pub fn parse_directory<R: Read + ?Sized>(r: &mut R) -> Result<BsaDirectory> {
 /// second call (e.g. a new `BufReader::new(..)` over the same source) silently
 /// drops that read-ahead and desyncs the stream position.
 ///
-/// Returns the parsed directory and the number of compressed entries left
-/// unresolved (see [`BsaDirectory::resolve_compressed_sizes`]).
+/// Returns the parsed directory and the number of entries left unresolved
+/// (see [`BsaDirectory::resolve_compressed_sizes`]).
 pub fn parse_directory_with_sizes<R: Read + ?Sized>(r: &mut R) -> Result<(BsaDirectory, usize)> {
     let mut dir = parse_directory(r)?;
     let unresolved = dir.resolve_compressed_sizes(r)?;
@@ -586,12 +625,14 @@ pub fn parse_directory_with_sizes<R: Read + ?Sized>(r: &mut R) -> Result<(BsaDir
 }
 
 /// List every entry's path in a BSA archive without reading any file data --
-/// not even to resolve a compressed entry's true size. This is the fast path
-/// when only names are needed: [`BsaArchive::open`] seeks into every
-/// compressed entry's data block for its 4-byte size header, which for an
-/// archive with hundreds of thousands of compressed entries costs that many
-/// random reads; this reads only the header, folder/file records, and the
-/// file-name block.
+/// not even to resolve an entry's true size. This is the fast path when only
+/// names are needed: [`BsaArchive::open`] seeks into every compressed
+/// entry's data block for its 4-byte size header, and -- when the archive
+/// embeds file names (header flag `0x100`) -- into every uncompressed
+/// entry's block too, to strip the embedded name out of its stored size;
+/// for an archive with hundreds of thousands of such entries that costs
+/// that many random reads, where this reads only the header, folder/file
+/// records, and the file-name block.
 ///
 /// Sizes are **not** available from this call -- use [`BsaArchive::open`] (or
 /// [`parse_directory_with_sizes`]) if you need them.
@@ -673,13 +714,22 @@ pub fn list_entry_paths_in_folder(path: &Path, folder: &str) -> Result<Vec<Strin
         .collect())
 }
 
-/// Resolve one compressed entry's true `size` and on-disk `packed_size` by
-/// seeking directly to its data block, mirroring the pre-streaming-parser
-/// behavior. Unlike [`BsaDirectory::resolve_compressed_sizes`], this never
-/// reads or validates the rest of the compressed payload and does not care
-/// what any other entry's offset is, so it naturally tolerates two entries
-/// sharing one offset and a truncated tail after the header.
-fn resolve_compressed_size_by_seek<R: Read + Seek + ?Sized>(
+/// Resolve one entry's true `size` and on-disk `packed_size` by seeking
+/// directly to its data block, mirroring the pre-streaming-parser behavior.
+/// Unlike [`BsaDirectory::resolve_compressed_sizes`], this never reads or
+/// validates the rest of a compressed payload and does not care what any
+/// other entry's offset is, so it naturally tolerates two entries sharing
+/// one offset and a truncated tail after the header.
+///
+/// For a **compressed** entry this reads the 4-byte original-size header
+/// (after the optional embedded name) exactly as before. For an
+/// **uncompressed** entry there is no such header: when `embed_file_names`
+/// is set, this only strips the entry's own name-prefix length out of its
+/// stored `size` (the block is otherwise just the raw data, so nothing else
+/// needs correcting); `packed_size` stays `0`. Called for uncompressed
+/// entries only when `embed_file_names` is set -- without embedded names an
+/// uncompressed entry's stored size is already exact and needs no seek.
+fn resolve_entry_size_by_seek<R: Read + Seek + ?Sized>(
     r: &mut R,
     entry: &mut BsaFileEntry,
     embed_file_names: bool,
@@ -692,9 +742,14 @@ fn resolve_compressed_size_by_seek<R: Read + Seek + ?Sized>(
         r.read_exact(&mut skip)?;
         remaining = remaining.saturating_sub(1 + name_len);
     }
-    let original_size = read_u32(r)? as u64;
-    entry.packed_size = remaining.saturating_sub(4);
-    entry.size = original_size;
+    if entry.compressed {
+        let original_size = read_u32(r)? as u64;
+        entry.packed_size = remaining.saturating_sub(4);
+        entry.size = original_size;
+    } else {
+        entry.packed_size = 0;
+        entry.size = remaining;
+    }
     Ok(())
 }
 
@@ -718,14 +773,17 @@ impl BsaArchive {
     /// or [`extract_partial`](Self::extract_partial) for that.
     ///
     /// Compressed-entry sizes are resolved by seeking directly to each
-    /// entry's offset and reading its 4-byte original-size header --
+    /// entry's offset and reading its 4-byte original-size header -- and,
+    /// when the archive embeds file names (header flag `0x100`), so are
+    /// uncompressed-entry sizes, by seeking and stripping the name-prefix
+    /// length out of the stored size (no 4-byte header to read there) --
     /// deliberately *not* [`BsaDirectory::resolve_compressed_sizes`] (the
     /// forward-only resolver meant for non-seekable streams). Seeking per
     /// entry means: two entries that share one data block both resolve fine
     /// (nothing here assumes blocks are visited in a single forward pass);
     /// a truncated final block still resolves, since only its header is
-    /// ever read; and opening a multi-gigabyte archive costs one 4-byte read
-    /// per compressed entry rather than streaming every compressed block in
+    /// ever read; and opening a multi-gigabyte archive costs one small read
+    /// per entry needing resolution rather than streaming every block in
     /// full just to discard it.
     pub fn open(path: &Path) -> Result<Self> {
         let archive_path = path.to_string_lossy().to_string();
@@ -737,8 +795,17 @@ impl BsaArchive {
 
         let embed_file_names = (dir.archive_flags & FLAG_EMBED_FILE_NAMES) != 0;
 
-        for entry in dir.entries.iter_mut().filter(|e| e.compressed) {
-            resolve_compressed_size_by_seek(&mut r, entry, embed_file_names)?;
+        // Every compressed entry needs its true size read from its block's
+        // header regardless of embedded names. An uncompressed entry only
+        // needs a seek here when names ARE embedded (to strip the
+        // name-prefix length out of its stored size) -- otherwise its
+        // parse_directory size is already exact.
+        for entry in dir
+            .entries
+            .iter_mut()
+            .filter(|e| e.compressed || embed_file_names)
+        {
+            resolve_entry_size_by_seek(&mut r, entry, embed_file_names)?;
         }
 
         let mut entries = HashMap::with_capacity(dir.entries.len());
@@ -1141,20 +1208,39 @@ mod tests {
         // archive default).
         let mut block_bytes_per_entry: Vec<Vec<u8>> = Vec::new();
         let mut size_raw_per_entry: Vec<u32> = Vec::new();
-        for entries in folder_map.values() {
+        for (folder_name, entries) in folder_map.iter() {
             for (filename, content, want_compressed) in entries {
+                // Real archives embed the full `folder\filename` path, not
+                // the bare filename (xEdit's writer, wbBSArchive.pas:2188,
+                // writes `aFile.Name`, which is the path). The reader only
+                // reads the length byte and that many bytes -- it never
+                // checks the name matches the file record -- so a fixture
+                // embedding just `filename` would pass every test today and
+                // still mismatch a later optimisation that infers the
+                // embedded length from `folder.len() + 1 + filename.len()`
+                // instead of reading the block.
+                let embedded_name = format!("{folder_name}\\{filename}");
                 let block = if *want_compressed {
                     let compressed_payload = compress_for_version(version, content);
                     let mut b = Vec::new();
                     if embed_names {
-                        b.push(filename.len() as u8);
-                        b.extend_from_slice(filename.as_bytes());
+                        b.push(embedded_name.len() as u8);
+                        b.extend_from_slice(embedded_name.as_bytes());
                     }
                     b.extend_from_slice(&(content.len() as u32).to_le_bytes());
                     b.extend_from_slice(&compressed_payload);
                     b
                 } else {
-                    content.clone()
+                    // Embedded names apply to every data block regardless of
+                    // compression (format flag 0x100) -- an uncompressed
+                    // entry's block is also prefixed with its name bstring.
+                    let mut b = Vec::new();
+                    if embed_names {
+                        b.push(embedded_name.len() as u8);
+                        b.extend_from_slice(embedded_name.as_bytes());
+                    }
+                    b.extend_from_slice(content);
+                    b
                 };
                 let toggled = default_compressed ^ *want_compressed;
                 let mut size_raw = block.len() as u32;
@@ -2561,5 +2647,184 @@ mod tests {
             msg.contains(&path.to_string_lossy().to_string()),
             "InvalidFormat error must name the archive path, got: {msg}"
         );
+    }
+
+    // ============== Embedded names + uncompressed entries (over-read bug) ==============
+
+    #[test]
+    fn test_uncompressed_entries_with_embedded_names_have_correct_size_and_bytes() {
+        // Archive flag 0x100: every data block (compressed or not) is
+        // prefixed with a 1-byte length + the entry's own file name. The
+        // stored file-record size covers that prefix too. Two uncompressed
+        // entries, the second being the archive's last file -- so an
+        // over-read on it hits EOF instead of stealing a next block's bytes.
+        let content_a = b"first uncompressed entry, embedded name prefix included";
+        let content_b = b"second uncompressed entry -- the archive's last file on disk";
+        let entries: Vec<(&str, &str, &[u8], bool)> = vec![
+            ("sounds", "a.wav", content_a.as_slice(), false),
+            ("sounds", "b.wav", content_b.as_slice(), false),
+        ];
+        let bsa = build_bsa_ex(105, &entries, None, 0, /* embed_names */ true, 0);
+
+        let path = std::env::temp_dir().join("bsa_test_uncompressed_embedded_names.bsa");
+        std::fs::write(&path, &bsa).unwrap();
+        let archive = BsaArchive::open(&path).expect("open v105 BSA with embedded names");
+
+        let entry_a = archive.get_entry("sounds\\a.wav").expect("a.wav");
+        assert_eq!(
+            entry_a.size,
+            content_a.len() as u64,
+            "a.wav's reported size must be its real data length, not inflated by the \
+             embedded name prefix"
+        );
+        assert_eq!(entry_a.packed_size, 0);
+
+        let entry_b = archive.get_entry("sounds\\b.wav").expect("b.wav");
+        assert_eq!(
+            entry_b.size,
+            content_b.len() as u64,
+            "b.wav (the last entry on disk) must not have its size inflated by the \
+             embedded name prefix either"
+        );
+
+        let bytes_a = archive
+            .extract("sounds\\a.wav")
+            .expect("extract a.wav must not read into b.wav's block");
+        assert_eq!(
+            bytes_a, content_a,
+            "a.wav's bytes must be exactly its own content, not trailing bytes from b.wav"
+        );
+
+        let bytes_b = archive
+            .extract("sounds\\b.wav")
+            .expect("extract b.wav (the last entry) must succeed, not hit EOF");
+        assert_eq!(bytes_b, content_b);
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_mixed_compressed_and_uncompressed_with_embedded_names() {
+        // One compressed, one uncompressed entry, both with embedded names --
+        // the compressed entry's resolution must stay exactly as before while
+        // the uncompressed one is also corrected.
+        let content_compressed =
+            b"this one gets compressed, repeat repeat repeat repeat repeat repeat repeat";
+        let content_plain = b"this one stays uncompressed and is the archive's last file";
+        let entries: Vec<(&str, &str, &[u8], bool)> = vec![
+            ("sounds", "clip.fuz", content_compressed.as_slice(), true),
+            ("sounds", "plain.wav", content_plain.as_slice(), false),
+        ];
+        let bsa = build_bsa_ex(105, &entries, None, 0, /* embed_names */ true, 0);
+
+        let path = std::env::temp_dir().join("bsa_test_mixed_embedded_names.bsa");
+        std::fs::write(&path, &bsa).unwrap();
+        let archive = BsaArchive::open(&path).expect("open mixed v105 BSA with embedded names");
+
+        let compressed_entry = archive.get_entry("sounds\\clip.fuz").expect("clip.fuz");
+        assert!(compressed_entry.compressed);
+        assert_eq!(compressed_entry.size, content_compressed.len() as u64);
+
+        let plain_entry = archive.get_entry("sounds\\plain.wav").expect("plain.wav");
+        assert!(!plain_entry.compressed);
+        assert_eq!(plain_entry.size, content_plain.len() as u64);
+        assert_eq!(plain_entry.packed_size, 0);
+
+        assert_eq!(
+            archive.extract("sounds\\clip.fuz").unwrap(),
+            content_compressed
+        );
+        assert_eq!(archive.extract("sounds\\plain.wav").unwrap(), content_plain);
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_uncompressed_entries_with_embedded_names_correct_via_forward_only_resolve() {
+        // The same scenario, but through the forward-only streaming path
+        // (`parse_directory` + `resolve_compressed_sizes`) rather than the
+        // seek-based `BsaArchive::open`.
+        let content_a = b"forward path entry A, uncompressed, embedded name prefix";
+        let content_b = b"forward path entry B, last file on disk, also uncompressed";
+        let entries: Vec<(&str, &str, &[u8], bool)> = vec![
+            ("sounds", "a.wav", content_a.as_slice(), false),
+            ("sounds", "b.wav", content_b.as_slice(), false),
+        ];
+        let bsa = build_bsa_ex(105, &entries, None, 0, /* embed_names */ true, 0);
+
+        let mut dir = parse_directory(&mut std::io::Cursor::new(bsa.clone())).unwrap();
+        let tail = std::io::Cursor::new(bsa[dir.bytes_consumed as usize..].to_vec());
+        let unresolved = dir.resolve_compressed_sizes(&mut NoSeek::new(tail)).expect(
+            "resolve_compressed_sizes must also correct uncompressed entries' sizes \
+                     when names are embedded",
+        );
+        assert_eq!(unresolved, 0);
+
+        let entry_a = dir
+            .entries
+            .iter()
+            .find(|e| e.filepath == "sounds\\a.wav")
+            .unwrap();
+        assert_eq!(entry_a.size, content_a.len() as u64);
+
+        let entry_b = dir
+            .entries
+            .iter()
+            .find(|e| e.filepath == "sounds\\b.wav")
+            .unwrap();
+        assert_eq!(entry_b.size, content_b.len() as u64);
+    }
+
+    #[test]
+    fn test_mixed_compressed_and_uncompressed_interleaved_via_forward_only_resolve() {
+        // Compressed, uncompressed, compressed, all with embedded names, over
+        // the forward-only streaming path -- the case where the `prev_block`
+        // / overlap bookkeeping in resolve_compressed_sizes sees both kinds
+        // of block back to back, not just one kind or the other.
+        // test_mixed_compressed_and_uncompressed_with_embedded_names only
+        // exercises `BsaArchive::open`'s seek-per-entry path, and the other
+        // forward-only test above has no compressed entry at all -- neither
+        // covers this.
+        let content_a = b"entry A, compressed, first on disk, repeat repeat repeat repeat";
+        let content_b = b"entry B, uncompressed, sandwiched between two compressed blocks";
+        let content_c = b"entry C, compressed, last on disk, repeat repeat repeat repeat repeat";
+        let entries: Vec<(&str, &str, &[u8], bool)> = vec![
+            ("sounds", "a.fuz", content_a.as_slice(), true),
+            ("sounds", "b.wav", content_b.as_slice(), false),
+            ("sounds", "c.fuz", content_c.as_slice(), true),
+        ];
+        let bsa = build_bsa_ex(105, &entries, None, 0, /* embed_names */ true, 0);
+
+        let mut dir = parse_directory(&mut std::io::Cursor::new(bsa.clone())).unwrap();
+        let tail = std::io::Cursor::new(bsa[dir.bytes_consumed as usize..].to_vec());
+        let unresolved = dir
+            .resolve_compressed_sizes(&mut NoSeek::new(tail))
+            .expect("resolve_compressed_sizes over interleaved compressed/uncompressed blocks");
+        assert_eq!(unresolved, 0);
+
+        let entry_a = dir
+            .entries
+            .iter()
+            .find(|e| e.filepath == "sounds\\a.fuz")
+            .unwrap();
+        assert!(entry_a.compressed);
+        assert_eq!(entry_a.size, content_a.len() as u64);
+
+        let entry_b = dir
+            .entries
+            .iter()
+            .find(|e| e.filepath == "sounds\\b.wav")
+            .unwrap();
+        assert!(!entry_b.compressed);
+        assert_eq!(entry_b.size, content_b.len() as u64);
+        assert_eq!(entry_b.packed_size, 0);
+
+        let entry_c = dir
+            .entries
+            .iter()
+            .find(|e| e.filepath == "sounds\\c.fuz")
+            .unwrap();
+        assert!(entry_c.compressed);
+        assert_eq!(entry_c.size, content_c.len() as u64);
     }
 }
