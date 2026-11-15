@@ -44,13 +44,16 @@ println!("{} files", dir.entries.len());
 For a **compressed** entry, `parse_directory` alone sets `size` and
 `packed_size` to the entry's on-disk block size, not its true uncompressed
 size — the real value lives in the data block, which directory parsing never
-reads. Resolve it, still without seeking, by continuing the same stream from
-`dir.bytes_consumed` into `dir.resolve_compressed_sizes(&mut reader)` — or call
+reads. The same is true of an **uncompressed** entry when the archive embeds
+file names (header flag `0x100`): every block, compressed or not, starts with
+a name bstring that the stored size also covers, so `size` is inflated by
+`1 + name_len` until resolved. Resolve either, still without seeking, by
+continuing the same stream from `dir.bytes_consumed` into
+`dir.resolve_compressed_sizes(&mut reader)` — or call
 `parse_directory_with_sizes(&mut reader)` to do both in one step. It returns
-the number of compressed entries it could *not* resolve (an overlapping or
-out-of-order data block the forward-only reader can't rewind to reach); two
-entries declaring the same offset, and a truncated final block, both still
-resolve.
+the number of entries it could *not* resolve (an overlapping or out-of-order
+data block the forward-only reader can't rewind to reach); two entries
+declaring the same offset, and a truncated final block, both still resolve.
 
 Both functions take `&mut R`, not `R`, specifically so you can reuse the same
 reader object across the two calls. Passing a value and constructing a second,
@@ -60,12 +63,14 @@ ahead and desyncs the stream position — always keep one buffered reader alive
 and pass `&mut` to it each time.
 
 **`BsaArchive::open` does not use `resolve_compressed_sizes`.** It seeks
-directly to each compressed entry's offset and reads its 4-byte original-size
-header independently, which is simpler and tolerates things the forward-only
-resolver can't: two entries sharing one data block, and a truncated final
-block. Use `resolve_compressed_sizes` (or `parse_directory_with_sizes`) only
-when you genuinely have no `Seek`, e.g. decompressing straight out of a zip or
-solid 7z entry.
+directly to each entry needing resolution — every compressed entry, plus every
+uncompressed entry too when file names are embedded — and reads its size
+independently (the 4-byte original-size header for a compressed entry; just
+the embedded name's length for an uncompressed one), which is simpler and
+tolerates things the forward-only resolver can't: two entries sharing one data
+block, and a truncated final block. Use `resolve_compressed_sizes` (or
+`parse_directory_with_sizes`) only when you genuinely have no `Seek`, e.g.
+decompressing straight out of a zip or solid 7z entry.
 
 ## Name-only listing
 
