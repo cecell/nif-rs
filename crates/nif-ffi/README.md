@@ -459,13 +459,31 @@ section). A header entry is listed once however many blocks reference it.
    block-size deltas, case-insensitive match keeping the new case, no-op maps,
    trailing NULs and Windows-1252 / UTF-8 strings, the heuristic-effect refusal, every
    refusal code, a damaged-output hook proving the read-back checks fire, replace +
-   inverse byte identity over every synthetic mesh, the C ABI and threads.
+   inverse byte identity over every synthetic mesh, the C ABI and threads. Review
+   additions: greyscale / sky / palette strings replaced, a block that does not walk
+   to its end refused (`skipped_blocks`), an unrelated byte and the max-length field
+   damaged through the tamper hook both refused, the max-length field never below the
+   longest string, the allocation bound, and `locate` refusing other formats.
    `tests/fuzz.rs` also feeds random maps to damaged meshes (never a panic; any output
-   re-parses). `#[ignore]`d real sweeps: `real_replace_facegen_sweep` and
-   `real_replace_other_meshes_sweep` in `tests/real_replace.rs` (2026-11-20: 9,473
-   loose FaceGen meshes, 9,415 with a facetint path, 9,419 replacements, 0 errors /
-   refusals, STRINGS changed exactly as expected, round trip byte-identical; 2,000
-   random other meshes: 0 errors, 0 refusals, 0 round-trip failures).
+   re-parses). `#[ignore]`d real sweeps in `tests/real_replace.rs`
+   (`cargo test -p nif-ffi --release --test real_replace -- --ignored --nocapture`),
+   re-run 2026-11-20 on the final code:
+   - `real_replace_facegen_sweep`: 9,473 loose FaceGen meshes, 9,415 with a
+     facetint path, 9,419 replacements, 0 errors / refusals, STRINGS changed exactly
+     as expected, round trip byte-identical (1 skipped as case-ambiguous).
+   - `real_replace_facegen_bsa_sweep`: the vanilla FaceGen meshes inside
+     `Skyrim - Meshes*.bsa` (read-only, via `bsa-reader`): 3,158 meshes, 3,150
+     replacements, 0 errors / refusals / round-trip failures.
+     `NIF_REPLACE_ALL_BSAS=1` scans every BSA in Data (none of the ~830 mod BSAs
+     here holds FaceGen meshes).
+   - `real_replace_other_meshes_sweep`: 2,000 random other meshes, first texture
+     path -> longer and back: 1,940 files, 0 errors / refusals / round-trip failures.
+   - `real_locate_audit_all_loose_meshes`: all 64,749 loose meshes; every
+     inline-string block walks to its exact end (0 `skipped_blocks`, 0 unlocatable;
+     8,481 effect shaders, 18,081 palette names, 2 sky shaders, 439
+     `NiStringsExtraData` strings, 2.2M texture slots); every greyscale / sky /
+     palette string replaced longer and back in 1,889 files, 38,858 replacements,
+     0 errors / round-trip failures.
 
 1. `tests/sections.rs`: each section on synthetic NIFs (EXTRA_DATA and COLLISION
    included: every extra-data payload on SE and LE, strings with block + field, owner

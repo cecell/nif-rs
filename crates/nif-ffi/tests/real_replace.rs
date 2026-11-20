@@ -302,7 +302,10 @@ fn real_replace_facegen_bsa_sweep() {
                             || n.starts_with("skyrim - meshes")
                             || matches!(
                                 n.as_str(),
-                                "update.bsa" | "dawnguard.bsa" | "hearthfires.bsa" | "dragonborn.bsa"
+                                "update.bsa"
+                                    | "dawnguard.bsa"
+                                    | "hearthfires.bsa"
+                                    | "dragonborn.bsa"
                             ))
                 })
                 .collect()
@@ -391,9 +394,7 @@ fn real_locate_audit_all_loose_meshes() {
             if new_kind
                 && !s.text.is_empty()
                 && s.text.is_ascii()
-                && !map
-                    .keys()
-                    .any(|k: &String| k.eq_ignore_ascii_case(&s.text))
+                && !map.keys().any(|k: &String| k.eq_ignore_ascii_case(&s.text))
             {
                 map.insert(s.text.clone(), format!("{}_renamed_longer", s.text));
             }
@@ -413,7 +414,10 @@ fn real_locate_audit_all_loose_meshes() {
             check_file(f, &bytes, &map, &mut t);
         }
     }
-    eprintln!("audit: {} loose meshes, {not_located} failed to locate", files.len());
+    eprintln!(
+        "audit: {} loose meshes, {not_located} failed to locate",
+        files.len()
+    );
     for (k, v) in &located {
         eprintln!("audit: located {k} x{v}");
     }

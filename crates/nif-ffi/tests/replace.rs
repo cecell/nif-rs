@@ -423,10 +423,17 @@ fn effect_shader_that_does_not_walk_to_its_end_is_refused_not_guessed() {
     blk.body.truncate(blk.body.len() - 8);
     let blocks = vec![node(0, 0, [0.0; 3], IDENT_ROT, 1.0, &[]), blk];
     let nif = build(100, &["Root"], &blocks);
-    let r = rep(&nif, json!({ "textures\\fx\\glow.dds": "textures\\fx\\x.dds" })).unwrap();
+    let r = rep(
+        &nif,
+        json!({ "textures\\fx\\glow.dds": "textures\\fx\\x.dds" }),
+    )
+    .unwrap();
     assert_eq!(r.report["replaced_count"], 0);
     assert_eq!(r.bytes, nif);
-    assert_eq!(r.report["refused"][0]["location"]["field"], "source_texture");
+    assert_eq!(
+        r.report["refused"][0]["location"]["field"],
+        "source_texture"
+    );
     assert_eq!(r.report["skipped_blocks"][0]["block"], 1);
     assert_eq!(
         r.report["skipped_blocks"][0]["block_type"],
@@ -529,7 +536,10 @@ fn string_palette_is_reported_as_skipped() {
     ];
     let nif = build(100, &["Root"], &blocks);
     let r = rep(&nif, json!({ "Root": "Base" })).unwrap();
-    assert_eq!(r.report["skipped_blocks"][0]["block_type"], "NiStringPalette");
+    assert_eq!(
+        r.report["skipped_blocks"][0]["block_type"],
+        "NiStringPalette"
+    );
 }
 
 #[test]

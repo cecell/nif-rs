@@ -87,9 +87,11 @@ int nif_inspect(const uint8_t* buf, size_t len, uint32_t what_flags,
  * exactly); the new string is written with ITS OWN case.  No substring matching.
  * In scope: the header string table (which every name / text key / bone LOD /
  * extra-data string refers to) and the SizedStrings inside block bodies:
- * BSShaderTextureSet slots, the BSEffectShaderProperty source texture and
- * NiStringsExtraData entries -- exactly the locations nif_inspect's STRINGS
- * section lists.
+ * BSShaderTextureSet slots, the BSEffectShaderProperty source and greyscale
+ * textures, the BSSkyShaderProperty texture, NiStringsExtraData entries and
+ * NiDefaultAVObjectPalette object names -- exactly the locations nif_inspect's
+ * STRINGS section lists.  A block whose layout does not verify is left alone
+ * and listed in the report's "skipped_blocks"; check it.
  *
  * Encoding: ASCII is written as is.  Non-ASCII goes out as UTF-8 if the string
  * it replaces was non-ASCII UTF-8, otherwise as Windows-1252; a character
@@ -103,7 +105,8 @@ int nif_inspect(const uint8_t* buf, size_t len, uint32_t what_flags,
  * returned and the input is untouched.  NIF_ERR_REFUSED means the library built
  * a result but would not hand it over because it failed its own checks
  * (re-parse, same STRINGS list with exactly the requested changes, same block
- * count / types / sizes except the changed ones).
+ * count / types / sizes except the changed ones, maximum string length, every
+ * other byte identical).
  *
  * out_buf and out_len must not be NULL; out_report_json and err may be NULL.
  * An empty map or a map matching nothing returns a byte-identical copy.
