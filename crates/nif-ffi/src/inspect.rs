@@ -1,11 +1,10 @@
 //! `nif_inspect` core: bytes in, `serde_json::Value` out. No FFI in here, so it
 //! is directly testable and fuzzable. See `README.md` for the JSON schema.
 
-use std::collections::HashSet;
-
 use nif_header::{
     BS_VERSION_SKYRIM_LE, BS_VERSION_SKYRIM_SE, NifBlock, NifError, NifExtras, NifFile,
-    NifShapeBlock, format_version, is_hidden_flag, peek_versions,
+    NifShapeBlock, NifSkinInstanceBlock, SkinTransform, format_version, is_hidden_flag,
+    peek_counts, peek_versions,
 };
 use serde_json::{Map, Value, json};
 
@@ -29,6 +28,10 @@ const RESERVED: u32 = WHAT_EXTRA_DATA | WHAT_COLLISION;
 
 /// Largest input accepted (counts are checked against the buffer anyway).
 pub const MAX_INPUT_LEN: usize = 1 << 30;
+/// Most blocks a NIF may declare (`NIF_ERR_TOO_LARGE` above).
+pub const MAX_BLOCKS: u32 = 100_000;
+/// Most header strings a NIF may declare (`NIF_ERR_TOO_LARGE` above).
+pub const MAX_STRINGS: u32 = 100_000;
 
 /// Return codes (mirrored in `include/nif_api.h`).
 pub mod code {
@@ -84,20 +87,24 @@ fn jvec3(v: [f32; 3]) -> Value {
     Value::Array(v.iter().map(|&c| jf(c)).collect())
 }
 
-/// Inspect a NIF held in memory. `what` is an OR of the `WHAT_*` bits.
-pub fn inspect(buf: &[u8], what: u32) -> Result<Value, InspectError> {
-    if buf.is_empty() {
+/// Check the input size BEFORE anything else touches it (the FFI layer calls
+/// this before it forms a slice from the caller's pointer).
+pub fn check_len(len: usize) -> Result<(), InspectError> {
+    if len == 0 {
         return Err(err(code::INVALID_ARG, "empty input"));
     }
-    if buf.len() > MAX_INPUT_LEN {
+    if len > MAX_INPUT_LEN {
         return Err(err(
             code::TOO_LARGE,
-            format!(
-                "input of {} bytes exceeds the {MAX_INPUT_LEN} byte limit",
-                buf.len()
-            ),
+            format!("input of {len} bytes exceeds the {MAX_INPUT_LEN} byte limit"),
         ));
     }
+    Ok(())
+}
+
+/// Inspect a NIF held in memory. `what` is an OR of the `WHAT_*` bits.
+pub fn inspect(buf: &[u8], what: u32) -> Result<Value, InspectError> {
+    check_len(buf.len())?;
     if what == 0 {
         return Err(err(
             code::INVALID_ARG,
@@ -140,6 +147,21 @@ pub fn inspect(buf: &[u8], what: u32) -> Result<Value, InspectError> {
                 format_version(versions.version),
                 versions.user_version,
                 versions.user_version_2
+            ),
+        ));
+    }
+
+    // Every count is checked against the bytes left, but an EMPTY block or
+    // string still costs a table entry (a NifBlock is a few hundred bytes), so
+    // a structurally valid "count bomb" could build a table ~60x the input.
+    // Real meshes stay far below these (loose-mesh sweep: max 2,913 blocks).
+    if let Some((nb, ns)) = peek_counts(buf)
+        && (nb > MAX_BLOCKS || ns > MAX_STRINGS)
+    {
+        return Err(err(
+            code::TOO_LARGE,
+            format!(
+                "header declares {nb} blocks / {ns} strings; the limit is {MAX_BLOCKS} / {MAX_STRINGS}"
             ),
         ));
     }
@@ -238,11 +260,20 @@ fn rot_mul(a: &[f32; 9], b: &[f32; 9]) -> [f32; 9] {
     o
 }
 
-fn transpose(m: &[f32; 9]) -> [f32; 9] {
-    [m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]]
-}
-
 impl Xf {
+    /// A NIF `NiAVObject` / `SkinTransform` triple. The on-disk Matrix33 is used
+    /// as stored, row-major (`x' = m0*x + m1*y + m2*z`): measured on 2,527 real
+    /// skinned shapes with rotated bones, this convention makes
+    /// `boneWorld * skinToBone` agree across a shape's bones 2,392 times, the
+    /// transposed one 4 times (`tests/real_meshes.rs`).
+    fn from_parts(rot: [f32; 9], trans: [f32; 3], scale: f32) -> Xf {
+        Xf { rot, trans, scale }
+    }
+
+    fn from_skin(t: &SkinTransform) -> Xf {
+        Xf::from_parts(t.rotation, t.translation, t.scale)
+    }
+
     fn apply(&self, v: [f32; 3]) -> [f32; 3] {
         let r = rot_apply(
             &self.rot,
@@ -255,7 +286,7 @@ impl Xf {
         ]
     }
 
-    /// `self` (parent) applied after `local`.
+    /// `self` (parent) applied after `local`: world = parent * (T * R * S).
     fn compose(&self, local: &Xf) -> Xf {
         let t = rot_apply(
             &self.rot,
@@ -281,117 +312,162 @@ fn is_bare_geometry_holder(s: &NifShapeBlock) -> bool {
     matches!(s.block_type.as_str(), "NiTriShapeData" | "NiTriStripsData")
 }
 
-struct Placed {
-    block: usize,
-    hidden: bool,
-    placement: &'static str,
-    /// Root transform excluded (the root is the placement anchor).
-    xf: Xf,
-    /// Root transform included.
-    xf_with_root: Xf,
-}
-
 const MAX_DEPTH: usize = 512;
 
+/// World transforms of every node / shape reachable from the root, in two
+/// variants: root transform excluded (`world`) and included (`world_root`).
 struct Walk<'a> {
     nif: &'a NifFile,
-    placed: Vec<Placed>,
-    seen: HashSet<usize>,
+    world: Vec<Option<Xf>>,
+    world_root: Vec<Option<Xf>>,
+    /// Shapes reached, in visit order, with their inherited Hidden state.
+    shapes: Vec<(usize, bool)>,
     depth_exceeded: bool,
 }
 
 impl Walk<'_> {
-    fn visit(
-        &mut self,
-        idx: usize,
-        parent: Xf,
-        parent_root: Xf,
-        is_root: bool,
-        hidden: bool,
-        depth: usize,
-    ) {
+    fn visit(&mut self, idx: usize, parent: Xf, parent_root: Xf, hidden: bool, depth: usize) {
         if depth > MAX_DEPTH {
             self.depth_exceeded = true;
             return;
         }
-        if !self.seen.insert(idx) {
-            return; // cycle / shared child: first visit wins
+        if self.world.get(idx).is_none_or(|w| w.is_some()) {
+            return; // out of range, or a cycle / shared child: first visit wins
         }
         match self.nif.block(idx) {
             Some(NifBlock::Node(n)) => {
-                let local = Xf {
-                    rot: n.rotation,
-                    trans: n.translation,
-                    scale: n.scale,
-                };
+                let local = Xf::from_parts(n.rotation, n.translation, n.scale);
                 let world_root = parent_root.compose(&local);
-                let world = if is_root {
+                // The root's own transform is the placement anchor: excluded.
+                let world = if depth == 0 {
                     IDENT
                 } else {
                     parent.compose(&local)
                 };
+                self.world[idx] = Some(world);
+                self.world_root[idx] = Some(world_root);
                 let h = hidden || is_hidden_flag(n.flags);
                 for &c in &n.children {
-                    if c >= 0 {
-                        self.visit(c as usize, world, world_root, false, h, depth + 1);
+                    if let Ok(c) = usize::try_from(c) {
+                        self.visit(c, world, world_root, h, depth + 1);
                     }
                 }
             }
             Some(NifBlock::Shape(s)) if !is_bare_geometry_holder(s) => {
-                let h = hidden || is_hidden_flag(s.flags);
-                let skinned = skin_instance(self.nif, s).is_some();
-                if skinned {
-                    let (xf, placement) = match self.nif.skin_bind_offset(s) {
-                        Some((t, m, sc)) => (
-                            Xf {
-                                // The library returns this matrix in the
-                                // column-major application convention.
-                                rot: transpose(&m),
-                                trans: t,
-                                scale: sc,
-                            },
-                            "skin_bind_offset",
-                        ),
-                        None => (IDENT, "identity_no_bind_offset"),
-                    };
-                    self.placed.push(Placed {
-                        block: idx,
-                        hidden: h,
-                        placement,
-                        xf,
-                        xf_with_root: xf,
-                    });
-                } else {
-                    let local = Xf {
-                        rot: s.rotation,
-                        trans: s.translation,
-                        scale: s.scale,
-                    };
-                    self.placed.push(Placed {
-                        block: idx,
-                        hidden: h,
-                        placement: "node_chain",
-                        xf: parent.compose(&local),
-                        xf_with_root: parent_root.compose(&local),
-                    });
-                }
+                let local = Xf::from_parts(s.rotation, s.translation, s.scale);
+                self.world[idx] = Some(parent.compose(&local));
+                self.world_root[idx] = Some(parent_root.compose(&local));
+                self.shapes.push((idx, hidden || is_hidden_flag(s.flags)));
             }
             _ => {}
         }
     }
 }
 
-fn skin_instance<'a>(
-    nif: &'a NifFile,
-    s: &NifShapeBlock,
-) -> Option<&'a nif_header::NifSkinInstanceBlock> {
-    if s.skin_ref < 0 {
-        return None;
-    }
-    match nif.block(s.skin_ref as usize) {
+fn skin_instance<'a>(nif: &'a NifFile, s: &NifShapeBlock) -> Option<&'a NifSkinInstanceBlock> {
+    match nif.block(usize::try_from(s.skin_ref).ok()?) {
         Some(NifBlock::SkinInstance(si)) => Some(si),
         _ => None,
     }
+}
+
+/// A physics-articulated rig (books, chains, doors: a `bhk*Constraint` block)
+/// has no valid static bind pose; the game settles it by physics and its
+/// skin-space vertices already are the rest shape (same rule as render-view).
+fn has_physics_constraint(nif: &NifFile) -> bool {
+    nif.blocks
+        .iter()
+        .any(|b| b.block_type().contains("Constraint"))
+}
+
+/// Bind-pose positions of a skinned shape's vertices, as the engine skins
+/// them: `v' = sum_k w_k * boneWorld[i_k] * skinToBone[i_k] * overall * v`
+/// (weights normalised). `worlds` decides whether the root transform is in.
+fn skinned_points(
+    nif: &NifFile,
+    s: &NifShapeBlock,
+    si: &NifSkinInstanceBlock,
+    worlds: &[Option<Xf>],
+    physics_rig: bool,
+) -> (Vec<[f32; 3]>, &'static str) {
+    if physics_rig {
+        return (s.verts.clone(), "skin_unposed_physics_rig");
+    }
+    let sd = match usize::try_from(si.skin_data_ref)
+        .ok()
+        .and_then(|i| nif.block(i))
+    {
+        Some(NifBlock::SkinData(sd)) => sd,
+        _ => return (s.verts.clone(), "skin_no_skin_data"),
+    };
+    let overall = Xf::from_skin(&sd.overall_transform);
+    let mats: Vec<Xf> = si
+        .bone_refs
+        .iter()
+        .enumerate()
+        .map(|(j, &r)| {
+            let bone_world = usize::try_from(r)
+                .ok()
+                .and_then(|u| worlds.get(u).copied().flatten())
+                .unwrap_or(IDENT);
+            let bind = sd.bone_transforms.get(j).map_or(IDENT, Xf::from_skin);
+            bone_world.compose(&bind).compose(&overall)
+        })
+        .collect();
+    let Some(first) = mats.first().copied() else {
+        return (s.verts.clone(), "skin_no_bones");
+    };
+    if let (Some(w), Some(ix)) = (&s.bone_weights, &s.bone_indices)
+        && w.len() == s.verts.len()
+        && ix.len() == s.verts.len()
+    {
+        let pts = s
+            .verts
+            .iter()
+            .zip(w.iter().zip(ix))
+            .map(|(&v, (wk, ik))| {
+                let mut acc = [0f32; 3];
+                let mut sum = 0f32;
+                for k in 0..4 {
+                    if wk[k] > 0.0
+                        && let Some(m) = mats.get(ik[k] as usize)
+                    {
+                        let p = m.apply(v);
+                        for (a, c) in acc.iter_mut().zip(p) {
+                            *a += wk[k] * c;
+                        }
+                        sum += wk[k];
+                    }
+                }
+                if sum > 0.0 {
+                    acc.map(|c| c / sum)
+                } else {
+                    first.apply(v)
+                }
+            })
+            .collect();
+        return (pts, "skin_weighted");
+    }
+    // No per-vertex weights decoded (LE NiSkinData keeps them per bone): exact
+    // when every bone agrees on the bind map, which is the common case.
+    let pts: Vec<[f32; 3]> = s.verts.iter().map(|&v| first.apply(v)).collect();
+    let agree = s
+        .verts
+        .iter()
+        .step_by((s.verts.len() / 32).max(1))
+        .all(|&v| {
+            let a = first.apply(v);
+            mats.iter().all(|m| {
+                let b = m.apply(v);
+                (0..3).all(|k| (a[k] - b[k]).abs() < 0.05)
+            })
+        });
+    let placement = if agree {
+        "skin_bones_agree"
+    } else {
+        "skin_first_bone_bones_disagree"
+    };
+    (pts, placement)
 }
 
 #[derive(Clone, Copy)]
@@ -431,10 +507,10 @@ impl Aabb {
     }
 }
 
-fn shape_aabb(s: &NifShapeBlock, xf: &Xf) -> Option<Aabb> {
+/// AABB of `pts`; `None` if any coordinate is non-finite.
+fn aabb_of(pts: impl IntoIterator<Item = [f32; 3]>) -> Option<Aabb> {
     let mut bb = Aabb::empty();
-    for &v in &s.verts {
-        let p = xf.apply(v);
+    for p in pts {
         if !p.iter().all(|c| c.is_finite()) {
             return None;
         }
@@ -451,48 +527,40 @@ fn bounds_section(nif: &NifFile) -> Value {
             .iter()
             .position(|b| matches!(b, NifBlock::Node(_)))
     };
+    let n = nif.blocks.len();
     let mut walk = Walk {
         nif,
-        placed: Vec::new(),
-        seen: HashSet::new(),
+        world: vec![None; n],
+        world_root: vec![None; n],
+        shapes: Vec::new(),
         depth_exceeded: false,
     };
     if let Some(r) = root {
-        walk.visit(r, IDENT, IDENT, true, false, 0);
+        walk.visit(r, IDENT, IDENT, false, 0);
     }
     // Shapes the walk never reached (under a node type the parser does not
     // expose, or with no root at all): placed by their own transform only.
-    let mut placed = std::mem::take(&mut walk.placed);
-    let reached: HashSet<usize> = placed.iter().map(|p| p.block).collect();
+    let mut placed: Vec<(usize, bool, bool)> =
+        walk.shapes.iter().map(|&(i, h)| (i, h, false)).collect();
     for (i, b) in nif.blocks.iter().enumerate() {
         if let NifBlock::Shape(s) = b
             && !is_bare_geometry_holder(s)
-            && !reached.contains(&i)
+            && walk.world[i].is_none()
         {
-            let xf = Xf {
-                rot: s.rotation,
-                trans: s.translation,
-                scale: s.scale,
-            };
-            placed.push(Placed {
-                block: i,
-                hidden: is_hidden_flag(s.flags),
-                placement: "orphan_own_transform",
-                xf,
-                xf_with_root: xf,
-            });
+            placed.push((i, is_hidden_flag(s.flags), true));
         }
     }
-    placed.sort_by_key(|p| p.block);
+    placed.sort_by_key(|p| p.0);
+    let physics_rig = has_physics_constraint(nif);
 
     let (mut all, mut visible, mut with_root) = (Aabb::empty(), Aabb::empty(), Aabb::empty());
     let mut shapes = Vec::new();
     let mut skipped = Vec::new();
-    for p in &placed {
-        let Some(NifBlock::Shape(s)) = nif.block(p.block) else {
+    for &(block, hidden, orphan) in &placed {
+        let Some(NifBlock::Shape(s)) = nif.block(block) else {
             continue;
         };
-        let skip = |reason: &str| json!({ "block": p.block, "name": s.name, "type": s.block_type, "reason": reason });
+        let skip = |reason: &str| json!({ "block": block, "name": s.name, "type": s.block_type, "reason": reason });
         if matches!(
             s.block_type.as_str(),
             "NiParticleSystem" | "BSStripParticleSystem"
@@ -504,23 +572,47 @@ fn bounds_section(nif: &NifFile) -> Value {
             skipped.push(skip("no_vertices"));
             continue;
         }
-        let (Some(bb), Some(bb_root)) = (shape_aabb(s, &p.xf), shape_aabb(s, &p.xf_with_root))
-        else {
+        let si = skin_instance(nif, s);
+        let (bb, bb_root, placement) = match si {
+            Some(si) => {
+                let (pts, placement) = skinned_points(nif, s, si, &walk.world, physics_rig);
+                let (pts_root, _) = skinned_points(nif, s, si, &walk.world_root, physics_rig);
+                (aabb_of(pts), aabb_of(pts_root), placement)
+            }
+            None => {
+                let (xf, xf_root, placement) = if orphan {
+                    let own = Xf::from_parts(s.rotation, s.translation, s.scale);
+                    (own, own, "orphan_own_transform")
+                } else {
+                    (
+                        walk.world[block].unwrap_or(IDENT),
+                        walk.world_root[block].unwrap_or(IDENT),
+                        "node_chain",
+                    )
+                };
+                (
+                    aabb_of(s.verts.iter().map(|&v| xf.apply(v))),
+                    aabb_of(s.verts.iter().map(|&v| xf_root.apply(v))),
+                    placement,
+                )
+            }
+        };
+        let (Some(bb), Some(bb_root)) = (bb, bb_root) else {
             skipped.push(skip("non_finite_vertices"));
             continue;
         };
         all.merge(&bb);
         with_root.merge(&bb_root);
-        if !p.hidden {
+        if !hidden {
             visible.merge(&bb);
         }
         shapes.push(json!({
-            "block": p.block,
+            "block": block,
             "name": s.name,
             "type": s.block_type,
-            "hidden": p.hidden,
-            "skinned": skin_instance(nif, s).is_some(),
-            "placement": p.placement,
+            "hidden": hidden,
+            "skinned": si.is_some(),
+            "placement": placement,
             "vertex_count": s.verts.len(),
             "aabb": bb.to_json(),
         }));
@@ -539,49 +631,46 @@ fn bounds_section(nif: &NifFile) -> Value {
 
 // ------------------------------------------------------------------ textures
 
-fn is_texturable_shape(s: &NifShapeBlock) -> bool {
-    !is_bare_geometry_holder(s)
-}
-
 fn textures_section(nif: &NifFile, extras: &NifExtras) -> Value {
     let mut out = Vec::new();
     for (i, b) in nif.blocks.iter().enumerate() {
         let NifBlock::Shape(s) = b else { continue };
-        if !is_texturable_shape(s) {
+        if is_bare_geometry_holder(s) {
             continue;
         }
         let mut shader_block: Value = Value::Null;
-        let mut shader_type_name: Value = Value::Null;
+        let mut shader_block_type: Value = Value::Null;
         let mut shader_type: Value = Value::Null;
         let mut shader_name = String::new();
         let mut material_path: Value = Value::Null;
         let mut effect_src: Value = Value::Null;
         let mut ts_block: Value = Value::Null;
         let mut slots = Vec::new();
-        if s.shader_ref >= 0 {
-            let si = s.shader_ref as usize;
-            if let Some(NifBlock::Shader(sh)) = nif.block(si) {
-                shader_block = json!(si);
-                shader_type_name = json!(sh.block_type);
-                if let Some(id) = extras.shaders.iter().find(|x| x.block == si) {
-                    shader_name = id.name.clone();
-                    shader_type = id.skyrim_shader_type.map_or(Value::Null, |t| json!(t));
-                }
-                let low = shader_name.to_ascii_lowercase();
-                if low.ends_with(".bgsm") || low.ends_with(".bgem") {
-                    material_path = json!(shader_name);
-                }
-                if let Some(src) = &sh.source_texture {
-                    effect_src = json!(src);
-                }
-                if sh.texture_set_ref >= 0 {
-                    let ti = sh.texture_set_ref as usize;
-                    if let Some(NifBlock::TextureSet(ts)) = nif.block(ti) {
-                        ts_block = json!(ti);
-                        for (slot, path) in ts.textures.iter().enumerate() {
-                            slots.push(json!({ "slot": slot, "path": path }));
-                        }
-                    }
+        if let Ok(si) = usize::try_from(s.shader_ref)
+            && let Some(NifBlock::Shader(sh)) = nif.block(si)
+        {
+            shader_block = json!(si);
+            shader_block_type = json!(sh.block_type);
+            if sh.block_type == "BSLightingShaderProperty" {
+                // nif-header decodes the on-disk Skyrim shader type and name.
+                shader_type = json!(sh.shader_type);
+                shader_name = sh.name.clone();
+            } else if let Some(id) = extras.shaders.iter().find(|x| x.block == si) {
+                shader_name = id.name.clone();
+            }
+            let low = shader_name.to_ascii_lowercase();
+            if low.ends_with(".bgsm") || low.ends_with(".bgem") {
+                material_path = json!(shader_name);
+            }
+            if let Some(src) = &sh.source_texture {
+                effect_src = json!(src);
+            }
+            if let Ok(ti) = usize::try_from(sh.texture_set_ref)
+                && let Some(NifBlock::TextureSet(ts)) = nif.block(ti)
+            {
+                ts_block = json!(ti);
+                for (slot, path) in ts.textures.iter().enumerate() {
+                    slots.push(json!({ "slot": slot, "path": path }));
                 }
             }
         }
@@ -590,7 +679,7 @@ fn textures_section(nif: &NifFile, extras: &NifExtras) -> Value {
             "shape_name": s.name,
             "shape_type": s.block_type,
             "shader_block": shader_block,
-            "shader_block_type": shader_type_name,
+            "shader_block_type": shader_block_type,
             "shader_type": shader_type,
             "shader_name": shader_name,
             "material_path": material_path,
@@ -687,7 +776,7 @@ fn skin_section(nif: &NifFile, extras: &NifExtras) -> Value {
                 json!({ "block": r, "name": name })
             })
             .collect();
-        let sk = s.skin_ref as usize;
+        let sk = s.skin_ref as usize; // >= 0: skin_instance() resolved it
         let partitions = extras.dismember.iter().find(|d| d.block == sk).map(|d| {
             d.parts
                 .iter()

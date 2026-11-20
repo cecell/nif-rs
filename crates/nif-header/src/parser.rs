@@ -34,6 +34,33 @@ pub(crate) struct Header {
     pub data_start: u64,
 }
 
+/// Windows-1252 code points for bytes 0x80..=0x9F (the five bytes 1252 leaves
+/// undefined map to the C1 control of the same value, as WHATWG does).
+const CP1252_80_9F: [char; 32] = [
+    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+];
+
+/// Decode a NIF string: as UTF-8 when the bytes are valid UTF-8, otherwise as
+/// Windows-1252 (Bethesda's tools write the ANSI code page). Every byte maps
+/// to a character, so nothing becomes U+FFFD and the original bytes can be
+/// recovered by applying the same rule in reverse. (Until 2026-11-20 this was
+/// `from_utf8_lossy`, which turned every non-UTF-8 byte into U+FFFD.)
+pub fn decode_nif_string(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => bytes
+            .iter()
+            .map(|&b| match b {
+                0x80..=0x9F => CP1252_80_9F[(b - 0x80) as usize],
+                _ => b as char,
+            })
+            .collect(),
+    }
+}
+
 /// Read the export header up to (and consuming) the first `\n` byte.
 fn read_export_header<R: Read>(r: &mut R) -> Result<String> {
     let mut bytes = Vec::with_capacity(64);
@@ -134,7 +161,7 @@ pub(crate) fn parse_header<R: Read + Seek>(r: &mut R) -> Result<Header> {
     for _ in 0..num_block_types {
         let tl = r.read_u32_le()? as usize;
         let bytes = read_checked_bytes(r, "block type name length", tl)?;
-        block_types.push(String::from_utf8_lossy(&bytes).into_owned());
+        block_types.push(decode_nif_string(&bytes));
     }
 
     // Per-block type indices (u16) + sizes (u32): 6 bytes per block.
@@ -158,7 +185,7 @@ pub(crate) fn parse_header<R: Read + Seek>(r: &mut R) -> Result<Header> {
     for _ in 0..num_strings {
         let sl = r.read_u32_le()? as usize;
         let bytes = read_checked_bytes(r, "string length", sl)?;
-        strings.push(String::from_utf8_lossy(&bytes).into_owned());
+        strings.push(decode_nif_string(&bytes));
     }
 
     // Groups
@@ -1024,10 +1051,14 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
         }
     }
     let mut r = Br::new(raw);
-    let name_idx = r.read_i32_le()?;
-    let name = resolve_string(strings, name_idx);
-    // extra-data ref + unknown + controller ref (3 × i32 = 12 bytes)
-    r.advance(12)?;
+    // nif.xml NiObjectNET for a BSLightingShaderProperty at bsver 83..=130:
+    // `Shader Type` (u32, BSLightingShaderType) comes FIRST, then `Name`
+    // (string index), `Num Extra Data List` + refs, `Controller`. Until
+    // 2026-11-20 this read the shader type as the name index and skipped a
+    // fixed 12 bytes, so `name` was strings[shader_type] and every field below
+    // was misaligned whenever the shader had extra-data refs.
+    let shader_type = r.read_u32_le()?;
+    let name = parse_niobject_net(&mut r, strings)?;
 
     // Shader flags 1 & 2
     let sf1 = r.read_u32_le()?;
@@ -1046,14 +1077,16 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
     // Python reference this was ported from had a phantom `shader_type` read here
     // that misaligned every field by 4 bytes: it corrupted glossiness (read 1.0
     // instead of e.g. 80/720), specular colour (read the strength into blue →
-    // WineBottle01B [1,1,1]→[1,1,3]) and strength). The SSE `BSLightingShaderProperty`
-    // body has NO shader-type field at this offset; the true order right after the
-    // texture-set ref is:
+    // WineBottle01B [1,1,1]→[1,1,3]) and strength). The shader type is NOT here:
+    // it is the first u32 of the body (read above). The true order right after
+    // the texture-set ref is:
     //   emissive_color(3f) · emissive_mult(f) · texture_clamp(u32) · alpha(f) ·
     //   refraction_strength(f) · glossiness(f) · specular_color(3f) ·
     //   specular_strength(f) · lighting_effect_1(f) · lighting_effect_2(f) ·
-    //   [environment_map_scale(f) — present only when env-mapping is active].
-    let shader_type: u32 = 0; // not reliably decodable here; see field doc.
+    //   [type-specific tail, nif.xml: env map scale iff type 1, tint iff 5/6, ...].
+    // The tail is still decoded by the older heuristics below (unchanged
+    // 2026-11-20 so rendering does not move); `shader_type` is now available
+    // to replace them.
     let mut emissive_color: Vec3 = [0.0, 0.0, 0.0];
     let mut emissive_mult: f32 = 1.0;
     let mut glossiness: f32 = 80.0;
@@ -1335,9 +1368,7 @@ fn parse_texture_set(raw: &[u8]) -> Result<NifTextureSetBlock> {
         r.need(slen)?;
         let bytes = &r.data[r.pos..r.pos + slen];
         r.pos += slen;
-        let text = String::from_utf8_lossy(bytes)
-            .trim_end_matches('\0')
-            .to_string();
+        let text = decode_nif_string(bytes).trim_end_matches('\0').to_string();
         textures.push(text);
     }
     Ok(NifTextureSetBlock { textures })

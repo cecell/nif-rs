@@ -65,8 +65,125 @@ fn bounds_section_applies_node_chain() {
     assert_eq!(hid["hidden"], true);
     let sk = shapes.iter().find(|s| s["name"] == "Skinned").unwrap();
     assert_eq!(sk["skinned"], true);
-    assert_eq!(sk["placement"], "identity_no_bind_offset");
+    // Skin instance without NiSkinData: vertices as stored.
+    assert_eq!(sk["placement"], "skin_no_skin_data");
     assert!(b["skipped"].as_array().unwrap().is_empty());
+}
+
+/// Skinned bounds = the engine's bind pose: per vertex,
+/// `sum w_k * boneWorld[k] * skinToBone[k] * overall * v`, root excluded.
+#[test]
+fn bounds_skinned_weighted_bind_pose() {
+    let v = inspect(&weighted_skin_mesh(), WHAT_BOUNDS).unwrap();
+    let b = &v["bounds"];
+    // v1 -> Rz90 (1,0,0) + (0,0,50) = (0,1,50)
+    // v2 -> 0.5*((-2,0,0)+(0,0,50)) + 0.5*((0,2,0)+(0,0,-50)) = (-1,1,0)
+    assert_eq!(f32s(&b["aabb"]["min"]), [-1.0, 1.0, 0.0]);
+    assert_eq!(f32s(&b["aabb"]["max"]), [0.0, 1.0, 50.0]);
+    assert_eq!(f32s(&b["aabb_root_transform_applied"]["min"]), [99.0, 1.0, 0.0]);
+    assert_eq!(f32s(&b["aabb_root_transform_applied"]["max"]), [100.0, 1.0, 50.0]);
+    assert_eq!(b["shapes"][0]["placement"], "skin_weighted");
+}
+
+/// No per-vertex weights (LE layout): every bone agrees on the bind map, so it
+/// is exact. Here skinToBone = inverse(boneWorld), so the bind map is identity.
+#[test]
+fn bounds_skinned_bones_agree_without_weights() {
+    // inverse of (Rz90, t(0,0,50)): R^T, -R^T t = (0,0,-50)
+    let rz90_t: [f32; 9] = [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let blocks = vec![
+        node(0, 0, [100.0, 0.0, 0.0], IDENT_ROT, 1.0, &[1, 2]),
+        node(1, 0, [0.0, 0.0, 50.0], ROT_Z90, 1.0, &[]),
+        shape(2, 0, [0.0; 3], IDENT_ROT, 1.0, &[[1.0, 0.0, 0.0], [0.0, 2.0, 3.0]], 3, -1),
+        skin_instance(4, 0, &[1]),
+        skin_data(
+            (IDENT_ROT, [0.0; 3], 1.0),
+            &[(rz90_t, [0.0, 0.0, -50.0], 1.0)],
+        ),
+    ];
+    let nif = build(100, &["Root", "Bone1", "Skin"], &blocks);
+    let v = inspect(&nif, WHAT_BOUNDS).unwrap();
+    let b = &v["bounds"];
+    assert_eq!(b["shapes"][0]["placement"], "skin_bones_agree");
+    assert_eq!(f32s(&b["aabb"]["min"]), [0.0, 0.0, 0.0]);
+    assert_eq!(f32s(&b["aabb"]["max"]), [1.0, 2.0, 3.0]);
+}
+
+/// The unskinned chain applies the stored Matrix33 row-major (verified on real
+/// skinned meshes, `tests/real_meshes.rs`): an asymmetric rotation must move
+/// (0,0,1) to +Y, not -Y, under Rx(-90) stored as rows (1,0,0),(0,0,1),(0,-1,0).
+#[test]
+fn bounds_rotation_is_row_major() {
+    let rx: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0];
+    let blocks = vec![
+        node(0, 0, [0.0; 3], IDENT_ROT, 1.0, &[1]),
+        node(1, 0, [0.0; 3], rx, 1.0, &[2]),
+        shape(2, 0, [0.0; 3], IDENT_ROT, 1.0, &[[0.0, 0.0, 1.0]], -1, -1),
+    ];
+    let nif = build(100, &["Root", "N", "S"], &blocks);
+    let v = inspect(&nif, WHAT_BOUNDS).unwrap();
+    assert_eq!(f32s(&v["bounds"]["aabb"]["min"]), [0.0, 1.0, 0.0]);
+}
+
+/// nif.xml NiObjectNET for BSLightingShaderProperty: Shader Type, THEN Name,
+/// then the extra-data list. The decoded name, type and the fields after them
+/// must be right, also with extra-data refs present.
+#[test]
+fn lighting_shader_type_name_and_alignment() {
+    for extra in [&[][..], &[0, 0][..]] {
+        let blocks = vec![
+            node(0, 0, [0.0; 3], IDENT_ROT, 1.0, &[1]),
+            shape(1, 0, [0.0; 3], IDENT_ROT, 1.0, &[[0.0; 3]], -1, 2),
+            lighting_shader_ex(6, 2, extra, 3),
+            texture_set(&["hair.dds"]),
+        ];
+        let nif_bytes = build(100, &["Root", "Shape", "HairShader"], &blocks);
+        let nif = nif_header::NifFile::from_bytes(&nif_bytes, "").unwrap();
+        let Some(nif_header::NifBlock::Shader(sh)) = nif.block(2) else {
+            panic!("shader block")
+        };
+        assert_eq!(sh.name, "HairShader", "extra refs {extra:?}");
+        assert_eq!(sh.shader_type, 6);
+        assert_eq!(sh.texture_set_ref, 3);
+        assert_eq!(sh.glossiness, 42.0);
+        let v = inspect(&nif_bytes, WHAT_TEXTURES | WHAT_STRINGS).unwrap();
+        let t = &v["textures"][0];
+        assert_eq!(t["shader_name"], "HairShader");
+        assert_eq!(t["shader_type"], 6);
+        assert_eq!(t["slots"][0]["path"], "hair.dds");
+    }
+}
+
+/// Non-UTF-8 strings decode as Windows-1252 (never U+FFFD); the JSON stays
+/// valid UTF-8.
+#[test]
+fn windows_1252_strings_are_decoded_losslessly() {
+    let blocks = vec![
+        node(0, 0, [0.0; 3], IDENT_ROT, 1.0, &[1]),
+        shape(1, 0, [0.0; 3], IDENT_ROT, 1.0, &[[0.0; 3]], -1, 2),
+        lighting_shader(0, -1, 3),
+        texture_set_raw(&[b"textures\\caf\xE9.dds", "textures\\naïve.dds".as_bytes()]),
+    ];
+    let mut bytes = build(100, &["Root", "Qx"], &blocks);
+    patch_bytes(&mut bytes, b"Qx", b"\x93x"); // header string: 0x93 = U+201C
+    let v = inspect(&bytes, WHAT_HEADER | WHAT_TEXTURES | WHAT_STRINGS).unwrap();
+    assert_eq!(v["header"]["strings"][1], "\u{201C}x");
+    assert_eq!(v["textures"][0]["slots"][0]["path"], "textures\\caf\u{e9}.dds");
+    // valid UTF-8 stays UTF-8
+    assert_eq!(v["textures"][0]["slots"][1]["path"], "textures\\naïve.dds");
+    let text = serde_json::to_string(&v).unwrap();
+    assert!(!text.contains('\u{FFFD}'));
+}
+
+#[test]
+fn block_and_string_count_caps() {
+    use nif_ffi::inspect::{MAX_BLOCKS, MAX_STRINGS};
+    let e = inspect(&empty_block_bomb(MAX_BLOCKS as usize + 1, 0), ALL).unwrap_err();
+    assert_eq!(e.code, code::TOO_LARGE, "{}", e.message);
+    let e = inspect(&empty_block_bomb(1, MAX_STRINGS as usize + 1), ALL).unwrap_err();
+    assert_eq!(e.code, code::TOO_LARGE, "{}", e.message);
+    // At the limit: accepted.
+    inspect(&empty_block_bomb(1000, 1000), ALL).unwrap();
 }
 
 #[test]
@@ -258,6 +375,51 @@ mod ffi {
         assert_eq!(rc, code::INVALID_ARG);
     }
 
+    /// The size limit is checked before a slice is formed from the pointer: a
+    /// huge `len` with a pointer to nothing must be refused, not read (a slice
+    /// over isize::MAX bytes is UB; debug builds abort on it).
+    #[test]
+    fn huge_len_is_refused_before_touching_the_pointer() {
+        let dangling = std::ptr::NonNull::<u8>::dangling().as_ptr();
+        for len in [usize::MAX, isize::MAX as usize + 1, (1usize << 30) + 1] {
+            let (rc, out, err) = call(dangling, len, WHAT_HEADER);
+            assert_eq!(rc, code::TOO_LARGE, "len {len}");
+            assert!(out.is_none());
+            assert!(err.unwrap().contains("limit"));
+        }
+    }
+
+    /// Out-params are reset on entry, so a caller's stale pointers never look
+    /// like results, and every error path sets *err.
+    #[test]
+    fn out_params_are_reset_on_every_path() {
+        let nif = standard_mesh(100);
+        let cases: [(*const u8, usize, u32, i32); 4] = [
+            (std::ptr::null(), 10, WHAT_HEADER, code::INVALID_ARG),
+            (nif.as_ptr(), nif.len(), 0, code::INVALID_ARG),
+            (nif.as_ptr(), 20, WHAT_HEADER, code::PARSE),
+            (nif.as_ptr(), nif.len(), WHAT_COLLISION, code::UNSUPPORTED_FLAGS),
+        ];
+        for (buf, len, what, want) in cases {
+            let mut out = 0x10 as *mut c_char; // stale garbage
+            let mut err = 0x10 as *mut c_char;
+            let rc = unsafe { nif_inspect(buf, len, what, &mut out, &mut err) };
+            assert_eq!(rc, want);
+            assert!(out.is_null(), "out_json not reset (rc {rc})");
+            assert!(!err.is_null(), "no error message (rc {rc})");
+            let msg = unsafe { CStr::from_ptr(err) }.to_str().unwrap().to_string();
+            assert!(!msg.is_empty());
+            unsafe { nif_free(err as *mut _) };
+        }
+        // Success: *err stays NULL.
+        let mut out = 0x10 as *mut c_char;
+        let mut err = 0x10 as *mut c_char;
+        let rc = unsafe { nif_inspect(nif.as_ptr(), nif.len(), WHAT_HEADER, &mut out, &mut err) };
+        assert_eq!(rc, 0);
+        assert!(err.is_null() && !out.is_null());
+        unsafe { nif_free(out as *mut _) };
+    }
+
     #[test]
     fn free_null_is_a_noop() {
         unsafe { nif_free(std::ptr::null_mut()) };
@@ -404,65 +566,92 @@ fn header_codes_match_rust_codes() {
     assert_eq!(flag("NIF_WHAT_COLLISION"), WHAT_COLLISION);
 }
 
-// ------------------------------------------------------------- real meshes
+// ------------------------------------------------------------ README schema
 
-/// Sweep ~500 loose meshes under `$SKYRIM_DATA_PATH/meshes`, every section.
-/// `cargo test -p nif-ffi --release -- --ignored real_meshes --nocapture`
-#[test]
-#[ignore = "reads the live Skyrim Data folder (SKYRIM_DATA_PATH)"]
-fn real_meshes_inspect_without_error() {
-    use std::collections::BTreeMap;
-    let Ok(data) = std::env::var("SKYRIM_DATA_PATH") else {
-        eprintln!("SKIP: SKYRIM_DATA_PATH not set");
-        return;
-    };
-    let root = std::path::Path::new(&data).join("meshes");
-    let mut files = Vec::new();
-    let mut stack = vec![root];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("nif")) {
-                files.push(p);
-            }
+/// Quoted keys (`"name":`) in the first code fence after `### \`section\``.
+fn readme_keys(readme: &str, section: &str) -> std::collections::BTreeSet<String> {
+    let heading = format!("### `{section}`");
+    let start = readme
+        .find(&heading)
+        .unwrap_or_else(|| panic!("README has no {heading}"));
+    let rest = &readme[start..];
+    let open = rest.find("```").expect("code fence") + 3;
+    let close = open + rest[open..].find("```").expect("closing fence");
+    let block = &rest[open..close];
+    let mut keys = std::collections::BTreeSet::new();
+    // Odd segments are inside quotes; a key is a quoted segment followed by ':'.
+    let segs: Vec<&str> = block.split('"').collect();
+    for i in (1..segs.len()).step_by(2) {
+        let after = segs.get(i + 1).map(|s| s.trim_start()).unwrap_or("");
+        if after.starts_with(':') {
+            keys.insert(segs[i].to_string());
         }
     }
-    files.sort();
-    let step = (files.len() / 500).max(1);
-    let mut per_engine: BTreeMap<String, usize> = BTreeMap::new();
-    let mut failures = Vec::new();
-    let mut checked = 0;
-    for p in files.iter().step_by(step).take(500) {
-        let Ok(bytes) = std::fs::read(p) else {
-            continue;
-        };
-        checked += 1;
-        match inspect(&bytes, ALL) {
-            Ok(v) => {
-                *per_engine
-                    .entry(v["header"]["engine"].as_str().unwrap().to_string())
-                    .or_default() += 1;
-            }
-            Err(e) if e.code == code::UNSUPPORTED_FORMAT => {
-                assert!(!e.message.is_empty());
-                *per_engine.entry("unsupported".into()).or_default() += 1;
-            }
-            Err(e) => failures.push(format!("{}: code {} {}", p.display(), e.code, e.message)),
-        }
-    }
-    eprintln!(
-        "checked {checked} of {} meshes: {per_engine:?}",
-        files.len()
-    );
-    assert!(
-        failures.is_empty(),
-        "{} failures:\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
+    keys
 }
+
+fn json_keys(v: &Value, out: &mut std::collections::BTreeSet<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m {
+                out.insert(k.clone());
+                json_keys(x, out);
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| json_keys(x, out)),
+        _ => {}
+    }
+}
+
+fn keys_check(readme: &str, outputs: &[Value]) -> Result<(), String> {
+    for section in ["header", "bounds", "textures", "strings", "skin"] {
+        let documented = readme_keys(readme, section);
+        let mut actual = std::collections::BTreeSet::new();
+        for o in outputs {
+            json_keys(&o[section], &mut actual);
+        }
+        if documented != actual {
+            return Err(format!(
+                "{section}: only in README {:?}, only in output {:?}",
+                documented.difference(&actual).collect::<Vec<_>>(),
+                actual.difference(&documented).collect::<Vec<_>>()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn schema_outputs() -> Vec<Value> {
+    // standard mesh: every section populated; second mesh: a skipped shape.
+    let skipped = build(
+        100,
+        &["Root"],
+        &[
+            node(0, 0, [0.0; 3], IDENT_ROT, 1.0, &[1]),
+            shape(0, 0, [0.0; 3], IDENT_ROT, 1.0, &[], -1, -1),
+        ],
+    );
+    vec![
+        inspect(&standard_mesh(100), ALL).unwrap(),
+        inspect(&skipped, ALL).unwrap(),
+    ]
+}
+
+#[test]
+fn readme_schema_matches_output() {
+    let readme =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
+    keys_check(&readme, &schema_outputs()).unwrap();
+}
+
+#[test]
+fn readme_schema_check_fires_on_a_missing_key() {
+    let readme =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
+    let mutated = readme.replacen("\"vertex_count\":", "\"vertex_cnt\":", 1);
+    assert_ne!(mutated, readme);
+    let e = keys_check(&mutated, &schema_outputs()).unwrap_err();
+    assert!(e.contains("vertex_cnt") && e.contains("vertex_count"), "{e}");
+}
+
+// Real-mesh sweep and investigations: tests/real_meshes.rs (#[ignore]d).

@@ -49,11 +49,21 @@ pub use compat::{
     SSE_ONLY_BLOCK_TYPES, check_compat, format_version,
 };
 pub use error::{NifError, Result};
+pub use parser::decode_nif_string;
 
 use parser::{
     compute_normals, parse_block, parse_dismember_parts, parse_header, peek_lighting_shader_ident,
     peek_name_index, read_block_bodies_from_cursor,
 };
+
+/// Texture slot 6 holds a `...FaceGenData\FaceTint\...` path (the old derived
+/// Face_Tint test, see [`NifFile::legacy_shader_type_hint`]).
+fn is_face_tint_texture_set(textures: Option<&[String]>) -> bool {
+    textures.and_then(|t| t.get(6)).is_some_and(|p| {
+        let lower = p.to_ascii_lowercase();
+        lower.contains("facegendata") && lower.contains("facetint")
+    })
+}
 
 /// The version triple of a NIF, read without decoding anything else (see
 /// [`peek_versions`]).
@@ -107,6 +117,39 @@ pub fn peek_versions(data: &[u8]) -> Result<NifVersions> {
         user_version: Some(user_version),
         user_version_2: Some(user_version_2),
     })
+}
+
+/// Declared `(num_blocks, num_strings)` of a 20.2.0.7 NIF header, read by
+/// skipping (no allocation), so a caller can refuse an absurd count before
+/// [`NifFile::from_bytes`] builds per-block / per-string tables. `None` when
+/// the header is not 20.2.0.7 or is cut short before the string count.
+pub fn peek_counts(data: &[u8]) -> Option<(u32, u32)> {
+    let nl = data.iter().take(257).position(|&b| b == b'\n')?;
+    let u32_at = |p: usize| -> Option<u32> {
+        data.get(p..p.checked_add(4)?)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let mut p = nl + 1;
+    if u32_at(p)? != 0x1402_0007 {
+        return None;
+    }
+    p += 1 + 4 + 4; // version, endian, user_version
+    let num_blocks = u32_at(p)?;
+    let bs = u32_at(p + 4)?;
+    p += 8;
+    // BSStreamHeader short strings: author, [process script], export, [max filepath].
+    let shorts = 2 + usize::from(bs < 131) + usize::from(bs >= 103);
+    for _ in 0..shorts {
+        p = p.checked_add(1 + *data.get(p)? as usize)?;
+    }
+    let num_types = u16::from_le_bytes([*data.get(p)?, *data.get(p + 1)?]);
+    p += 2;
+    for _ in 0..num_types {
+        p = p.checked_add(4)?.checked_add(u32_at(p)? as usize)?;
+    }
+    p = p.checked_add((num_blocks as usize).checked_mul(6)?)?;
+    let num_strings = u32_at(p)?;
+    Some((num_blocks, num_strings))
 }
 
 /// One `BSDismemberSkinInstance` partition entry (nif.xml `BodyPartList`).
@@ -452,7 +495,14 @@ impl NifFile {
                 });
             }
             let type_name = &header.block_types[type_idx];
-            let block = parse_block(type_name, body, &header.strings, header.user_version_2)?;
+            let block = parse_block(type_name, body, &header.strings, header.user_version_2)
+                .map_err(|e| match e {
+                    // Name the block, so a damaged file can be diagnosed.
+                    NifError::InvalidFormat { reason } => NifError::InvalidFormat {
+                        reason: format!("block {i} ({type_name}): {reason}"),
+                    },
+                    other => other,
+                })?;
             blocks.push(block);
         }
 
@@ -473,23 +523,41 @@ impl NifFile {
         Ok(nif)
     }
 
-    /// Derive [`NifShaderBlock::shader_type`] (`SHADER_TYPE_FACE_TINT` /
-    /// `SHADER_TYPE_TRAILING_TINT`) from evidence nif-header CAN decode
-    /// reliably, since the real on-disk shader-type field isn't reliably
-    /// positioned for shipped SSE `BSLightingShaderProperty` bodies (see that
-    /// field's doc). Two passes:
-    ///   1. A shader whose `BSShaderTextureSet` texture slot 6 (0-indexed)
-    ///      holds a `...FaceGenData\FaceTint\...` path is marked Face_Tint.
-    ///   2. A shader that tentatively decoded a trailing
-    ///      [`NifShaderBlock::trailing_tint_color`] (see `parser::parse_shader`)
-    ///      is confirmed (marked [`SHADER_TYPE_TRAILING_TINT`] — Hair_Tint OR
-    ///      Skin_Tint, see that constant's doc) only when its texture set's
-    ///      env-map slots (4 = cubemap, 5 = mask) are BOTH empty — this rules
-    ///      out an Eye_Envmap shape, whose different (undecoded) field layout
-    ///      can coincidentally leave the same 12-byte remainder. A shader
-    ///      that fails this check has its speculative `trailing_tint_color`
-    ///      cleared rather than reported as a plausible-looking but wrong
-    ///      colour.
+    /// Confirm or clear each shader's speculative
+    /// [`NifShaderBlock::trailing_tint_color`] (see `parser::parse_shader`): it
+    /// is kept only when the texture set's env-map slots (4 = cubemap,
+    /// 5 = mask) are BOTH empty, which rules out an Eye_Envmap shape whose
+    /// different field layout can coincidentally leave the same 12-byte
+    /// remainder.
+    ///
+    /// Until 2026-11-20 this also OVERWROTE [`NifShaderBlock::shader_type`]
+    /// with a derived Face_Tint (4, from a `FaceGenData\FaceTint` slot-6
+    /// texture) or trailing-tint (6) marker, because the on-disk type was
+    /// believed unreadable. It is the first u32 of the body and is now decoded,
+    /// so the derived markers are no longer written; the old passes are kept
+    /// below only as the comparison the real-mesh sweep reports.
+    /// The value [`NifShaderBlock::shader_type`] held before 2026-11-20, when it
+    /// was derived instead of decoded: [`SHADER_TYPE_FACE_TINT`] for a
+    /// `FaceGenData\FaceTint` slot-6 texture, [`SHADER_TYPE_TRAILING_TINT`] when a
+    /// trailing tint colour survived, else 0. For callers migrating off it and
+    /// for the real-mesh comparison; new code should read `shader_type`.
+    pub fn legacy_shader_type_hint(&self, s: &NifShaderBlock) -> u32 {
+        let textures = match usize::try_from(s.texture_set_ref)
+            .ok()
+            .and_then(|i| self.blocks.get(i))
+        {
+            Some(NifBlock::TextureSet(ts)) => Some(ts.textures.as_slice()),
+            _ => None,
+        };
+        if is_face_tint_texture_set(textures) {
+            SHADER_TYPE_FACE_TINT
+        } else if s.trailing_tint_color.is_some() {
+            SHADER_TYPE_TRAILING_TINT
+        } else {
+            0
+        }
+    }
+
     fn resolve_shader_hints(&mut self) {
         fn texture_slots(blocks: &[NifBlock], texture_set_ref: i32) -> Option<&[String]> {
             if texture_set_ref < 0 {
@@ -507,38 +575,18 @@ impl NifFile {
                 .unwrap_or(true)
         };
 
-        let mut face_tint: Vec<usize> = Vec::new();
-        let mut hair_tint: Vec<usize> = Vec::new();
         let mut clear_hair_tint: Vec<usize> = Vec::new();
         for (i, block) in self.blocks.iter().enumerate() {
             let NifBlock::Shader(s) = block else {
                 continue;
             };
             let textures = texture_slots(&self.blocks, s.texture_set_ref);
-            let is_face_tint = textures.and_then(|t| t.get(6)).is_some_and(|p| {
-                let lower = p.to_ascii_lowercase();
-                lower.contains("facegendata") && lower.contains("facetint")
-            });
-            if is_face_tint {
-                face_tint.push(i);
-                continue;
+            if is_face_tint_texture_set(textures) {
+                continue; // a Face_Tint shader never had its tint cleared
             }
-            if s.trailing_tint_color.is_some() {
-                if slot_empty(textures, 4) && slot_empty(textures, 5) {
-                    hair_tint.push(i);
-                } else {
-                    clear_hair_tint.push(i);
-                }
-            }
-        }
-        for i in face_tint {
-            if let Some(NifBlock::Shader(s)) = self.blocks.get_mut(i) {
-                s.shader_type = blocks::SHADER_TYPE_FACE_TINT;
-            }
-        }
-        for i in hair_tint {
-            if let Some(NifBlock::Shader(s)) = self.blocks.get_mut(i) {
-                s.shader_type = blocks::SHADER_TYPE_TRAILING_TINT;
+            if s.trailing_tint_color.is_some() && !(slot_empty(textures, 4) && slot_empty(textures, 5))
+            {
+                clear_hair_tint.push(i);
             }
         }
         for i in clear_hair_tint {

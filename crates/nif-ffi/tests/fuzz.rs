@@ -8,7 +8,10 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use nif_ffi::inspect::{WHAT_BOUNDS, WHAT_HEADER, WHAT_SKIN, WHAT_STRINGS, WHAT_TEXTURES, inspect};
+use nif_ffi::inspect::{
+    MAX_BLOCKS, MAX_STRINGS, WHAT_BOUNDS, WHAT_HEADER, WHAT_SKIN, WHAT_STRINGS, WHAT_TEXTURES, code,
+    inspect,
+};
 
 const CAP: usize = 64 * 1024 * 1024;
 
@@ -61,6 +64,7 @@ fn corpus() -> Vec<(String, Vec<u8>)> {
     let mut v = vec![
         ("synthetic-se".to_string(), common::standard_mesh(100)),
         ("synthetic-le".to_string(), common::standard_mesh(83)),
+        ("synthetic-skinned".to_string(), common::weighted_skin_mesh()),
     ];
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../render-view/fixtures/facegen-repro/mod2_00013269.nif");
@@ -112,14 +116,35 @@ fn damaged_input_never_panics_or_allocates_hugely() {
     }
     eprintln!("fuzz: {cases} cases, {oks} random-flip mutants still inspected OK");
     assert!(cases > 5000);
-    assert_bounded("total");
+    assert_bounded("fuzz corpus");
 
-    // Proof the cap check can fire: a deliberate over-cap allocation must trip
-    // the counter (done last, so it cannot pollute the measurement above).
-    let big: Vec<u8> = Vec::with_capacity(CAP + 1);
-    drop(big);
+    // 4. Structurally VALID count bombs (every count fits the buffer): empty
+    //    blocks / empty strings just over and at the nif-ffi caps. Also run on
+    //    other threads: the global allocator sees every thread's allocations.
+    let over = common::empty_block_bomb(MAX_BLOCKS as usize + 1, 0);
+    let at = common::empty_block_bomb(MAX_BLOCKS as usize, MAX_STRINGS as usize);
+    std::thread::scope(|s| {
+        s.spawn(|| assert_eq!(inspect(&over, ALL).unwrap_err().code, code::TOO_LARGE));
+        s.spawn(|| inspect(&at, ALL).unwrap());
+    });
+    assert_bounded("count bombs at / over the caps");
+
+    // Proof the measurement is real and the caps are load-bearing (done last
+    // so it cannot pollute the numbers above): parsing the over-cap bomb with
+    // nif-header directly, i.e. without nif-ffi's cap, on ANOTHER thread, must
+    // trip the counter -- a few hundred bytes of NifBlock per 6-byte block.
+    let big = common::empty_block_bomb(
+        CAP / std::mem::size_of::<nif_header::NifBlock>() + 1000,
+        0,
+    );
+    std::thread::spawn(move || {
+        let nif = nif_header::NifFile::from_bytes(&big, "").unwrap();
+        std::hint::black_box(&nif);
+    })
+    .join()
+    .unwrap();
     assert!(
         MAX_ALLOC.load(Ordering::Relaxed) > CAP,
-        "allocator counter did not see an over-cap allocation"
+        "the counter did not see the uncapped parse's over-cap allocation"
     );
 }

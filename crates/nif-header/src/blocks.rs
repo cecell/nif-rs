@@ -151,19 +151,16 @@ pub struct NifShapeBlock {
     pub flags: u16,
 }
 
-/// Well-known `BSLightingShaderPropertyShaderType` enum values (NifSkope),
-/// used as DERIVED markers for [`NifShaderBlock::shader_type`] — see that
-/// field's doc for why they are computed post-parse (`NifFile::
-/// resolve_shader_hints`) rather than decoded from a fixed on-disk offset.
+/// `BSLightingShaderType` Face_Tint (nif.xml). [`NifShaderBlock::shader_type`]
+/// is decoded from disk since 2026-11-20; before that this value was a
+/// DERIVED marker (see [`crate::NifFile::legacy_shader_type_hint`]).
 pub const SHADER_TYPE_FACE_TINT: u32 = 4;
-/// Set for a shader that decoded a trailing 12-byte tint colour (see
+/// The value [`crate::NifFile::legacy_shader_type_hint`] returns for a shader
+/// that decoded a trailing 12-byte tint colour (see
 /// [`NifShaderBlock::trailing_tint_color`]) AND whose texture set rules out
-/// an Eye_Envmap false-positive. **Not the same confidence as
-/// [`SHADER_TYPE_FACE_TINT`]**: nif.xml's real `BSLightingShaderType` enum
-/// has BOTH `Hair_Tint` (6) and `Skin_Tint` (5) leaving a trailing colour in
-/// this position, and nif-header can't yet tell them apart from the body
-/// alone (would need the actual on-disk shader-type field, which isn't
-/// reliably positioned here — see [`NifShaderBlock::shader_type`]'s doc).
+/// an Eye_Envmap false-positive. Hair_Tint's enum value; the on-disk type
+/// ([`NifShaderBlock::shader_type`], decoded since 2026-11-20) tells
+/// `Hair_Tint` (6) from `Skin_Tint` (5), which this marker could not.
 /// Named for its VALUE (6, `Hair_Tint`'s enum value) as the more common case
 /// (hair/brow/beard), not as a verified identification — a scar/blemish
 /// decal (`Skin_Tint`, 5) can set this too (observed: a NIF's
@@ -187,21 +184,20 @@ pub struct NifShaderBlock {
     pub block_type: String,
     /// Resolved name string.
     pub name: String,
-    /// Skyrim shader sub-type (`BSLightingShaderType`): 0 = Default, 1 =
-    /// Environment Map, 5 = Eye Environment Map, … ⚠ NOT decoded from a fixed
-    /// on-disk offset — raw-byte dumps of real SSE meshes (`NIF_DUMP_SHADER=1`)
-    /// show the field nif.xml documents at this position is not reliably
-    /// present/aligned for shipped SSE `BSLightingShaderProperty` bodies (see
-    /// `parser::parse_shader`'s field-layout note). Instead, [`NifFile::
-    /// resolve_shader_hints`] DERIVES [`SHADER_TYPE_FACE_TINT`] and
-    /// [`SHADER_TYPE_TRAILING_TINT`] from evidence that IS reliable —
-    /// texture-slot content and a decoded trailing tint colour — after every
-    /// block has parsed. Left `0` ("not recognised as Face_Tint or a
-    /// trailing-tint shader"; not necessarily truly Default) for everything
-    /// else, including Eye_Envmap,
-    /// which this crate does not attempt to identify. Env-mapping (glass/
-    /// metal reflection) is separately gated on the SLSF1 Environment_Mapping
-    /// flag (`shader_flags_1 & 0x80`), not this field.
+    /// Skyrim shader sub-type (`BSLightingShaderType`, nif.xml): 0 Default,
+    /// 1 Environment Map, 2 Glow, 3 Parallax, 4 Face Tint, 5 Skin Tint,
+    /// 6 Hair Tint, 7 Parallax Occ, 11 MultiLayer Parallax, 14 Sparkle Snow,
+    /// 16 Eye Envmap, …. Decoded from disk for `BSLightingShaderProperty`
+    /// (the first u32 of the body, before the name — nif.xml `NiObjectNET`
+    /// `Shader Type`, `BS_GTE_SKY && BS_LTE_FO4`); 0 for
+    /// `BSEffectShaderProperty`, which has none.
+    ///
+    /// Before 2026-11-20 this field was NOT decoded: it was 0 or a derived
+    /// marker (4 / 6) set by `NifFile::resolve_shader_hints`, and the first u32
+    /// was misread as the name index. [`NifFile::legacy_shader_type_hint`]
+    /// still returns the old derived value. Env-mapping (glass/metal
+    /// reflection) remains gated on the SLSF1 Environment_Mapping flag
+    /// (`shader_flags_1 & 0x80`) in the tail decode.
     pub shader_type: u32,
     /// Block index of a `BSShaderTextureSet`, or `-1`.
     pub texture_set_ref: i32,

@@ -87,7 +87,10 @@ pub unsafe extern "C" fn nif_inspect(
                 message: "buf is NULL or len is 0".into(),
             });
         }
-        // SAFETY: non-null, `len` readable bytes per the contract.
+        // Size limit BEFORE forming the slice: a slice longer than isize::MAX
+        // is undefined behaviour even if never read.
+        inspect::check_len(len)?;
+        // SAFETY: non-null, `len` readable bytes per the contract, len <= 1 GiB.
         let slice = unsafe { std::slice::from_raw_parts(buf, len) };
         let value = inspect::inspect(slice, what_flags)?;
         serde_json::to_string(&value).map_err(|e| InspectError {
