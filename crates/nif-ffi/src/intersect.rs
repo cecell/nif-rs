@@ -3,8 +3,8 @@
 //!
 //! Method: each mesh is placed in the world, then solidified with a voxel grid
 //! (`nif_header::solid`: ray-parity along three axes, two of three must agree,
-//! so the small holes Skyrim meshes have do not matter), per shape, and the
-//! shapes OR-ed together. Both grids share one voxel size and one lattice
+//! so the small holes Skyrim meshes have do not matter), all of a mesh's
+//! shapes in one raster by default (see [`Solidify`]). Both grids share one voxel size and one lattice
 //! (integer cell coordinates), so the overlap is a plain AND of the two.
 //! `surfaces_touch` is an exact triangle/triangle test, so thin shells that
 //! cross without enclosing any volume are still reported.
@@ -75,11 +75,52 @@ enum Geom {
     Both,
 }
 
+/// How a mesh's shapes become one solid.
+///
+/// Measured (review of Batch D, `real_solidify_modes`: 300 loose multi-shape
+/// architecture meshes with solid-layer collision, visual volume / collision
+/// volume): per_shape p10 0.27 / median 0.85 / p90 1.15 (25 below 0.25);
+/// union 0.76 / 1.00 / 1.09 (6 below 0.25); hybrid 0.80 / 1.02 / 1.28.
+/// Per-shape loses walls split into open pieces AND over-fills a lone concave
+/// shell (NorRmBgWallFront01Magnus 2.43 vs union 1.01). Union is closest, so
+/// it is the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Solidify {
+    /// Each shape solidified on its own, the results OR-ed. Shapes that only
+    /// close together (a box of 6 separate planes) have no volume; shapes that
+    /// interpenetrate keep all of theirs.
+    PerShape,
+    /// Every triangle of the mesh in one parity raster (default;
+    /// occluder-solver's way). Shapes that close together get their volume;
+    /// where two closed shapes overlap, parity cancels and that overlap is
+    /// lost.
+    Union,
+    /// `PerShape` OR `Union`: recovers union's overlap loss but also keeps
+    /// per-shape's false fill of open shells.
+    Hybrid,
+}
+
+/// Visual shape categories left out by default (`"include"` adds them back).
+pub const CATEGORIES: [&str; 5] = [
+    "alpha_blend",
+    "effect_shader",
+    "decal",
+    "hidden",
+    "editor_marker",
+];
+
 struct Options {
     geometry: Geom,
     voxel: Option<f32>,
     matrix: [Option<[f32; 9]>; 2],
+    solidify: Solidify,
+    /// Indices into [`CATEGORIES`] to keep.
+    include: [bool; 5],
+    max_pairs: u64,
 }
+
+/// Default cap on exact triangle/triangle tests in `surfaces_touch`.
+pub const MAX_TRI_PAIRS: u64 = 20_000_000;
 
 fn bad(msg: impl Into<String>) -> InspectError {
     err(code::INVALID_OPTIONS, msg)
@@ -106,6 +147,9 @@ fn parse_options(json: &str) -> Result<Options, InspectError> {
         geometry: Geom::Visual,
         voxel: None,
         matrix: [None, None],
+        solidify: Solidify::Union,
+        include: [false; 5],
+        max_pairs: MAX_TRI_PAIRS,
     };
     if json.trim().is_empty() {
         return Ok(o);
@@ -147,6 +191,41 @@ fn parse_options(json: &str) -> Result<Options, InspectError> {
                     }
                 }
             }
+            "solidify" => {
+                o.solidify = match v.as_str() {
+                    Some("per_shape") => Solidify::PerShape,
+                    Some("union") => Solidify::Union,
+                    Some("hybrid") => Solidify::Hybrid,
+                    _ => {
+                        return Err(bad(
+                            "solidify must be \"hybrid\", \"per_shape\" or \"union\"",
+                        ));
+                    }
+                }
+            }
+            "include" => {
+                let arr = v.as_array().ok_or_else(|| {
+                    bad(format!("include must be an array of: {}", CATEGORIES.join(", ")))
+                })?;
+                for x in arr {
+                    let k = x
+                        .as_str()
+                        .and_then(|s| CATEGORIES.iter().position(|c| *c == s))
+                        .ok_or_else(|| {
+                            bad(format!(
+                                "include entry {x} is not one of: {}",
+                                CATEGORIES.join(", ")
+                            ))
+                        })?;
+                    o.include[k] = true;
+                }
+            }
+            "max_tri_pairs" => {
+                o.max_pairs = v
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| bad("max_tri_pairs must be a positive integer"))?;
+            }
             other => return Err(bad(format!("unknown option \"{other}\""))),
         }
     }
@@ -169,7 +248,41 @@ struct Mesh {
     notes: Vec<String>,
 }
 
-fn load_mesh(buf: &[u8], which: Geom) -> Result<Mesh, InspectError> {
+/// The categories of [`CATEGORIES`] a visual shape falls in.
+///
+/// alpha_blend: `NiAlphaProperty` blending enabled (flags bit 0, normal or
+/// additive); effect_shader: a `BSEffectShaderProperty` (glows, fx planes);
+/// decal: SLSF1 `Decal` (bit 26) or `Dynamic_Decal` (bit 27) per nif.xml
+/// `SkyrimShaderPropertyFlags1`; hidden: own or ancestor `Hidden` flag;
+/// editor_marker: the CK's invisible marker shapes (render-view / occluder-solver
+/// name rule). Alpha TEST (cut-out) alone is not a category: the shape renders
+/// opaque where it renders.
+pub(crate) fn shape_categories(nif: &NifFile, p: &crate::geom::PlacedShape<'_>) -> [bool; 5] {
+    let s = p.shape;
+    let alpha_blend = usize::try_from(s.alpha_ref)
+        .ok()
+        .and_then(|i| match nif.block(i) {
+            Some(nif_header::NifBlock::Other { raw, .. }) if raw.len() >= 3 => {
+                let n = raw.len();
+                Some(u16::from_le_bytes([raw[n - 3], raw[n - 2]]) & 1 != 0)
+            }
+            _ => None,
+        })
+        .unwrap_or(false);
+    let shader = usize::try_from(s.shader_ref).ok();
+    let effect = shader.and_then(|i| nif.block_type_name(i)) == Some("BSEffectShaderProperty");
+    let decal = shader
+        .and_then(|i| match nif.block(i) {
+            Some(nif_header::NifBlock::Shader(sh)) => Some(sh.shader_flags_1 & (3 << 26) != 0),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let n = s.name.to_ascii_lowercase();
+    let marker = n.contains("editormarker") || n == "marker" || n.contains("editor marker");
+    [alpha_blend, effect, decal, p.hidden, marker]
+}
+
+fn load_mesh(buf: &[u8], which: Geom, include: &[bool; 5]) -> Result<Mesh, InspectError> {
     let (nif, extras) = parse_checked(buf, true)?;
     let mut notes = Vec::new();
     let shapes = match which {
@@ -178,10 +291,11 @@ fn load_mesh(buf: &[u8], which: Geom) -> Result<Mesh, InspectError> {
             let (placed, skipped) = placed_shapes(&nif, &extras);
             notes.extend(skipped.into_iter().map(|s| format!("skipped {s}")));
             let mut out = Vec::new();
-            let mut hidden = 0;
+            let mut left_out = [0usize; 5];
             for p in &placed {
-                if p.hidden {
-                    hidden += 1;
+                let cats = shape_categories(&nif, p);
+                if let Some(k) = (0..5).find(|&k| cats[k] && !include[k]) {
+                    left_out[k] += 1;
                     continue;
                 }
                 let t = world_tris(p);
@@ -189,8 +303,13 @@ fn load_mesh(buf: &[u8], which: Geom) -> Result<Mesh, InspectError> {
                     out.push(t);
                 }
             }
-            if hidden > 0 {
-                notes.push(format!("{hidden} hidden shape(s) ignored"));
+            for (k, &n) in left_out.iter().enumerate() {
+                if n > 0 {
+                    notes.push(format!(
+                        "{n} {} shape(s) left out (add \"{}\" to \"include\" to count them)",
+                        CATEGORIES[k], CATEGORIES[k]
+                    ));
+                }
             }
             out
         }
@@ -314,11 +433,19 @@ fn cell_count(lo: [i64; 3], hi: [i64; 3]) -> u64 {
         .fold(1u64, |a, d| a.saturating_mul(d))
 }
 
-fn solidify(shapes: &[Vec<Tri>], b: &Box3, h: f32) -> Solid {
+fn solidify(shapes: &[Vec<Tri>], b: &Box3, h: f32, mode: Solidify) -> Solid {
     let (lo, hi) = lattice(b, h);
     let dims = [0, 1, 2].map(|k| (hi[k] - lo[k]) as u32);
     let origin = [0, 1, 2].map(|k| lo[k] as f32 * h);
     let mut grid = VoxelGrid::new(origin, h, dims);
+    if mode != Solidify::PerShape {
+        let all: Vec<Tri> = shapes.iter().flatten().copied().collect();
+        grid = rasterise_solid(&all, &grid);
+        // A single shape: per-shape is the same raster again.
+        if mode == Solidify::Union || shapes.len() < 2 {
+            return Solid { grid, i0: lo };
+        }
+    }
     for s in shapes {
         let sb = Box3::of(std::slice::from_ref(s));
         let (slo, shi) = lattice(&sb, h);
@@ -353,38 +480,54 @@ fn surface_voxels(g: &VoxelGrid) -> u64 {
         .count() as u64
 }
 
-fn overlap_voxels(a: &Solid, b: &Solid) -> u64 {
+impl Solid {
+    /// Is lattice cell `p` set (false outside the grid)?
+    fn at(&self, p: [i64; 3]) -> bool {
+        let r = [0, 1, 2].map(|k| p[k] - self.i0[k]);
+        if (0..3).any(|k| r[k] < 0 || r[k] >= i64::from(self.grid.dims[k])) {
+            return false;
+        }
+        self.grid.get(r[0] as u32, r[1] as u32, r[2] as u32)
+    }
+}
+
+/// Voxels set in both, and how many of those have a 6-neighbour that is not.
+fn overlap_voxels(a: &Solid, b: &Solid) -> (u64, u64) {
     let mut lo = [0i64; 3];
     let mut hi = [0i64; 3];
     for k in 0..3 {
         lo[k] = a.i0[k].max(b.i0[k]);
         hi[k] = (a.i0[k] + i64::from(a.grid.dims[k])).min(b.i0[k] + i64::from(b.grid.dims[k]));
         if hi[k] <= lo[k] {
-            return 0;
+            return (0, 0);
         }
     }
-    let mut n = 0u64;
+    let both = |p: [i64; 3]| a.at(p) && b.at(p);
+    let (mut n, mut surf) = (0u64, 0u64);
     for z in lo[2]..hi[2] {
         for y in lo[1]..hi[1] {
             for x in lo[0]..hi[0] {
-                let ga = a.grid.get(
-                    (x - a.i0[0]) as u32,
-                    (y - a.i0[1]) as u32,
-                    (z - a.i0[2]) as u32,
-                );
-                if ga
-                    && b.grid.get(
-                        (x - b.i0[0]) as u32,
-                        (y - b.i0[1]) as u32,
-                        (z - b.i0[2]) as u32,
-                    )
+                if !both([x, y, z]) {
+                    continue;
+                }
+                n += 1;
+                if [
+                    [x - 1, y, z],
+                    [x + 1, y, z],
+                    [x, y - 1, z],
+                    [x, y + 1, z],
+                    [x, y, z - 1],
+                    [x, y, z + 1],
+                ]
+                .into_iter()
+                .any(|q| !both(q))
                 {
-                    n += 1;
+                    surf += 1;
                 }
             }
         }
     }
-    n
+    (n, surf)
 }
 
 fn tri_box(t: &Tri) -> Box3 {
@@ -399,54 +542,120 @@ fn boxes_overlap(a: &Box3, b: &Box3) -> bool {
     (0..3).all(|k| a.min[k] <= b.max[k] && b.min[k] <= a.max[k])
 }
 
-/// Exact: does any triangle of `a` touch any triangle of `b`? A uniform grid
-/// over the overlap region keeps it from being quadratic.
-fn surfaces_touch(a: &[Vec<Tri>], b: &[Vec<Tri>], region: &Box3) -> bool {
-    let pick = |s: &[Vec<Tri>]| -> Vec<(Tri, Box3)> {
+/// Outcome of [`surfaces_touch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Touch {
+    /// `Some(true)` a crossing found, `Some(false)` none exists, `None` the
+    /// pair cap was reached first (undetermined).
+    touch: Option<bool>,
+    /// Exact triangle/triangle tests run.
+    pairs: u64,
+}
+
+/// A bounding-volume hierarchy over triangle boxes (median split on the
+/// longest axis, leaves of up to 8): the broad phase of [`surfaces_touch`].
+struct Bvh {
+    /// (box, first, count): `count == 0` is an inner node whose children are
+    /// `first` and `first + 1`.
+    nodes: Vec<(Box3, u32, u32)>,
+    order: Vec<u32>,
+}
+
+impl Bvh {
+    fn new(boxes: &[Box3]) -> Bvh {
+        let mut order: Vec<u32> = (0..boxes.len() as u32).collect();
+        let mut nodes = vec![(Box3::empty(), 0u32, 0u32)];
+        // (node, lo, hi) to build
+        let mut todo = vec![(0usize, 0usize, order.len())];
+        while let Some((ni, lo, hi)) = todo.pop() {
+            let mut bb = Box3::empty();
+            for &i in &order[lo..hi] {
+                bb.add(boxes[i as usize].min);
+                bb.add(boxes[i as usize].max);
+            }
+            if hi - lo <= 8 {
+                nodes[ni] = (bb, lo as u32, (hi - lo) as u32);
+                continue;
+            }
+            let axis = (0..3)
+                .max_by(|&x, &y| {
+                    (bb.max[x] - bb.min[x]).total_cmp(&(bb.max[y] - bb.min[y]))
+                })
+                .unwrap_or(0);
+            let mid = (lo + hi) / 2;
+            let key = |i: &u32| boxes[*i as usize].min[axis] + boxes[*i as usize].max[axis];
+            order[lo..hi].select_nth_unstable_by(mid - lo, |p, q| key(p).total_cmp(&key(q)));
+            let c = nodes.len();
+            nodes.push((Box3::empty(), 0, 0));
+            nodes.push((Box3::empty(), 0, 0));
+            nodes[ni] = (bb, c as u32, 0);
+            todo.push((c, lo, mid));
+            todo.push((c + 1, mid, hi));
+        }
+        Bvh { nodes, order }
+    }
+}
+
+/// Exact: does any triangle of `a` touch any triangle of `b`? Broad phase: a
+/// BVH over `b`'s triangles in the overlap region; at most `max_pairs` exact
+/// tests, then the answer is undetermined (`touch: None`) rather than slow.
+fn surfaces_touch(
+    a: &[Vec<Tri>],
+    b: &[Vec<Tri>],
+    region: &Box3,
+    max_pairs: u64,
+) -> Touch {
+    let pick = |s: &[Vec<Tri>]| -> (Vec<Tri>, Vec<Box3>) {
         s.iter()
             .flatten()
             .map(|t| (*t, tri_box(t)))
             .filter(|(_, bb)| boxes_overlap(bb, region))
-            .collect()
+            .unzip()
     };
-    let (ta, tb) = (pick(a), pick(b));
+    let ((ta, ba), (tb, bb)) = (pick(a), pick(b));
+    let mut pairs = 0u64;
     if ta.is_empty() || tb.is_empty() {
-        return false;
+        return Touch {
+            touch: Some(false),
+            pairs,
+        };
     }
-    const N: usize = 24;
-    let size: [f32; 3] = [0, 1, 2].map(|k| ((region.max[k] - region.min[k]) / N as f32).max(1e-4));
-    let cell =
-        |k: usize, v: f32| (((v - region.min[k]) / size[k]).floor().max(0.0) as usize).min(N - 1);
-    let mut cells: Vec<Vec<u32>> = vec![Vec::new(); N * N * N];
-    for (i, (_, bb)) in tb.iter().enumerate() {
-        for z in cell(2, bb.min[2])..=cell(2, bb.max[2]) {
-            for y in cell(1, bb.min[1])..=cell(1, bb.max[1]) {
-                for x in cell(0, bb.min[0])..=cell(0, bb.max[0]) {
-                    cells[x + N * (y + N * z)].push(i as u32);
+    let bvh = Bvh::new(&bb);
+    let mut stack: Vec<u32> = Vec::with_capacity(64);
+    for (t, tbox) in ta.iter().zip(&ba) {
+        stack.clear();
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let (nb, first, count) = bvh.nodes[ni as usize];
+            if !boxes_overlap(&nb, tbox) {
+                continue;
+            }
+            if count == 0 {
+                stack.push(first);
+                stack.push(first + 1);
+                continue;
+            }
+            for &j in &bvh.order[first as usize..(first + count) as usize] {
+                if !boxes_overlap(tbox, &bb[j as usize]) {
+                    continue;
+                }
+                if pairs >= max_pairs {
+                    return Touch { touch: None, pairs };
+                }
+                pairs += 1;
+                if tri_tri_intersect(t, &tb[j as usize]) {
+                    return Touch {
+                        touch: Some(true),
+                        pairs,
+                    };
                 }
             }
         }
     }
-    let mut stamp = vec![u32::MAX; tb.len()];
-    for (ai, (t, bb)) in ta.iter().enumerate() {
-        for z in cell(2, bb.min[2])..=cell(2, bb.max[2]) {
-            for y in cell(1, bb.min[1])..=cell(1, bb.max[1]) {
-                for x in cell(0, bb.min[0])..=cell(0, bb.max[0]) {
-                    for &j in &cells[x + N * (y + N * z)] {
-                        if stamp[j as usize] == ai as u32 {
-                            continue;
-                        }
-                        stamp[j as usize] = ai as u32;
-                        let (u, ub) = &tb[j as usize];
-                        if boxes_overlap(bb, ub) && tri_tri_intersect(t, u) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
+    Touch {
+        touch: Some(false),
+        pairs,
     }
-    false
 }
 
 fn pct(part: u64, whole: u64) -> Value {
@@ -463,8 +672,9 @@ fn compare(
     mb: &Mesh,
     ca: (&[f32; 9], &Placement, f32),
     cb: (&[f32; 9], &Placement, f32),
-    voxel: Option<f32>,
+    opts: &Options,
 ) -> Result<Value, InspectError> {
+    let voxel = opts.voxel;
     let mut notes: Vec<String> = Vec::new();
     for n in &ma.notes {
         notes.push(format!("A: {n}"));
@@ -515,6 +725,8 @@ fn compare(
         out.extend([
             ("intersects".into(), json!(false)),
             ("surfaces_touch".into(), json!(false)),
+            ("surfaces_touch_capped".into(), json!(false)),
+            ("tri_pairs_tested".into(), json!(0)),
             (
                 "volume_a".into(),
                 if ba.valid() { Value::Null } else { json!(0.0) },
@@ -572,23 +784,34 @@ fn compare(
         }
     }
 
-    let sa = solidify(&wa, &ba, h);
-    let sb = solidify(&wb, &bb, h);
+    let sa = solidify(&wa, &ba, h, opts.solidify);
+    let sb = solidify(&wb, &bb, h, opts.solidify);
     let (na, nb) = (sa.grid.count(), sb.grid.count());
     let region_overlap = boxes_overlap(&ba, &bb);
-    let ov = if region_overlap {
+    let (ov, sf_ov) = if region_overlap {
         overlap_voxels(&sa, &sb)
     } else {
-        0
+        (0, 0)
     };
-    let touch = region_overlap && {
+    let touch = if region_overlap {
         let mut r = Box3::empty();
         for k in 0..3 {
             r.min[k] = ba.min[k].max(bb.min[k]);
             r.max[k] = ba.max[k].min(bb.max[k]);
         }
-        surfaces_touch(&wa, &wb, &r)
+        surfaces_touch(&wa, &wb, &r, opts.max_pairs)
+    } else {
+        Touch {
+            touch: Some(false),
+            pairs: 0,
+        }
     };
+    if touch.touch.is_none() {
+        notes.push(format!(
+            "surfaces_touch undetermined: stopped after {} triangle pairs (max_tri_pairs)",
+            touch.pairs
+        ));
+    }
     let v1 = f64::from(h).powi(3);
     for (side, n) in [("A", na), ("B", nb)] {
         if n == 0 {
@@ -599,16 +822,37 @@ fn compare(
         }
     }
     let (sf_a, sf_b) = (surface_voxels(&sa.grid), surface_voxels(&sb.grid));
+    // pct = 100 ov / n. Each count is uncertain by half its boundary layer,
+    // so to first order |d pct| <= 100 (0.5 s_ov / n + ov 0.5 s_n / n^2).
     let err_pp = |surf: u64, n: u64| -> Value {
         if n == 0 {
             Value::Null
         } else {
-            json!((50.0 * surf as f64 / n as f64).min(100.0))
+            let (n, s, o, so) = (n as f64, surf as f64, ov as f64, sf_ov as f64);
+            json!((50.0 * (so / n + o * s / (n * n))).min(100.0))
+        }
+    };
+    let rel = |surf: u64, n: u64| -> Value {
+        if n == 0 {
+            Value::Null
+        } else {
+            json!(50.0 * surf as f64 / n as f64)
         }
     };
     out.extend([
-        ("intersects".into(), json!(ov > 0 || touch)),
-        ("surfaces_touch".into(), json!(touch)),
+        (
+            "intersects".into(),
+            json!(ov > 0 || touch.touch == Some(true)),
+        ),
+        (
+            "surfaces_touch".into(),
+            touch.touch.map_or(Value::Null, Value::Bool),
+        ),
+        (
+            "surfaces_touch_capped".into(),
+            json!(touch.touch.is_none()),
+        ),
+        ("tri_pairs_tested".into(), json!(touch.pairs)),
         ("volume_a".into(), json!(na as f64 * v1)),
         ("volume_b".into(), json!(nb as f64 * v1)),
         ("overlap_volume".into(), json!(ov as f64 * v1)),
@@ -618,14 +862,23 @@ fn compare(
         (
             "error_estimate".into(),
             json!({
-                "method": "surface-voxel fraction: volume is counted by voxel centres, so the \
-                           boundary layer is uncertain by about half a voxel; the bound is \
-                           50 * surface_voxels / volume_voxels percentage points \
-                           (a heuristic, not a guarantee)",
+                "method": "surface-voxel fraction: volumes are counted by voxel centres, so \
+                           each count is uncertain by about half its boundary layer (voxels \
+                           with a clear 6-neighbour). volume_*_rel_error_pct = 50 * surface / \
+                           volume voxels; pct_*_abs_error = 50 * (overlap_surface / n + \
+                           overlap * surface / n^2) points, n the mesh's own voxels. A \
+                           conservative first-order bound: against analytic spheres, \
+                           prisms and cubes at 16-64 voxels across and 4 lattice offsets \
+                           the actual error never exceeded 0.22 of it and was usually \
+                           under 0.05 of it (README)",
                 "surface_voxels_a": sf_a,
                 "surface_voxels_b": sf_b,
+                "surface_voxels_overlap": sf_ov,
                 "volume_voxels_a": na,
                 "volume_voxels_b": nb,
+                "overlap_voxels": ov,
+                "volume_a_rel_error_pct": rel(sf_a, na),
+                "volume_b_rel_error_pct": rel(sf_b, nb),
                 "pct_a_inside_b_abs_error": err_pp(sf_a, na),
                 "pct_b_inside_a_abs_error": err_pp(sf_b, nb),
             }),
@@ -654,11 +907,11 @@ pub fn intersect(
     };
     let mut results: Vec<(Geom, Value)> = Vec::new();
     for &g in kinds {
-        let (xa, xb) = (load_mesh(a, g)?, load_mesh(b, g)?);
-        results.push((
-            g,
-            compare(&xa, &xb, (&ma, pa, sa), (&mb, pb, sb), opts.voxel)?,
-        ));
+        let (xa, xb) = (
+            load_mesh(a, g, &opts.include)?,
+            load_mesh(b, g, &opts.include)?,
+        );
+        results.push((g, compare(&xa, &xb, (&ma, pa, sa), (&mb, pb, sb), &opts)?));
     }
     let name = |g: Geom| {
         if g == Geom::Visual {

@@ -466,39 +466,79 @@ volume lies inside the other?
 CommonLibSSE-NG `NiMatrix3::SetEulerAnglesXYZ` (the engine's own); `world = pos +
 scale * M * local`. A positive Z angle turns +X toward -Y (clockwise seen from
 above, the CK's sign): `rot = (0, 0, pi/2)` puts a mesh that ran along +X along
--Y. The same convention is in occluder-solver `euler.rs` and was proved against
-the live game by render-view's `model_matrix` (2026-08-12); TES5Edit stores the
-three floats raw (`wbVec3Rot`) and carries no matrix, so it neither confirms nor
-contradicts it. A caller who would rather not rely on it passes `"matrix"`.
+-Y. The same convention is in occluder-solver `euler.rs`. Evidence that it is
+how the GAME builds a reference's world matrix (not only what the NiMatrix3
+helper computes): render-view's `model_matrix` (`scene_render.rs`) places REFRs
+with `forward_rot(rx, ry, rz).transpose()`, where `forward_rot` is `Rz(z) Ry(y)
+Rx(x)` in Skyrim axes (render-view's Y-up remap `(x, y, z) -> (x, z, -y)` is a
+proper rotation, so conjugating by it keeps each elementary rotation and angle);
+its transpose is exactly `Rx(-x) Ry(-y) Rz(-z)`, and translation / scale compose
+as `T * R * S`. That matrix was checked against the director's live game on
+2026-08-12 with three anchors no other order satisfies at once (test
+`placement_is_inverse_euler`): pure-yaw refs 0009DCFA / 0005ED90 correct only at
+`-yaw`, ref 0009DD04 (rx ~180) unchanged, and the tilted ref 00060182 (rx 91.6,
+ry -1.1, rz 62.7), wrong under both yaw signs, correct only under the full
+transpose. Like the game (render-view, same date: BarLeft01 / DeerSkullHornsStatic)
+the root node's own transform is not applied. TES5Edit stores the three floats raw
+(`wbVec3Rot`) and carries no matrix, so it neither confirms nor contradicts it. A
+caller who would rather not rely on it passes `"matrix"`.
 
 `options_json` (NULL / empty = defaults): `"geometry"`: `"visual"` (default: the
-shapes BOUNDS measures, skinned ones in rest pose, hidden ones ignored),
+shapes BOUNDS measures, skinned ones in rest pose, minus the categories below),
 `"collision"` (nif-header collision triangles of the solid-layer objects; every
 object if none is solid) or `"both"`. `"voxel"`: voxel edge in game units (default:
 auto, so the smaller mesh spans 64 voxels on its largest axis, coarsened in 1.25x
 steps until each mesh's grid is at most 64 M cells; an explicit `voxel` needing more
 is refused, `NIF_ERR_TOO_LARGE`). `"matrix": {"a": [9], "b": [9]}`: a row-major 3x3
-(`M * v`) that replaces the rotation of that placement. Unknown keys or bad values
--> `NIF_ERR_INVALID_OPTIONS`.
+(`M * v`) that replaces the rotation of that placement. `"solidify"`: `"union"`
+(default), `"per_shape"` or `"hybrid"` (below). `"include"`: an array of visual shape
+categories to count that are left out by default: `"alpha_blend"` (NiAlphaProperty
+blending on, normal or additive; alpha TEST alone is not a category), `"effect_shader"`
+(BSEffectShaderProperty: glows, fx planes), `"decal"` (SLSF1 Decal or Dynamic_Decal,
+bits 26 / 27), `"hidden"` (own or ancestor Hidden flag), `"editor_marker"` (the CK's
+invisible marker shapes). Decals and alpha cards are not volume, and a glass pane
+must not make a wall thicker; the notes say how many shapes each category left out.
+`"max_tri_pairs"`: cap on exact triangle tests for `surfaces_touch` (default 20 M).
+Unknown keys or bad values -> `NIF_ERR_INVALID_OPTIONS`.
 
-Volume is measured by solidifying each shape with ray parity along the three axes
-(two of three must say inside, so the small holes real meshes have do not matter)
-and OR-ing the shapes. Both meshes use one voxel size and one lattice. Meshes with no
-closed volume (a plane, an open shell) have volume 0 and a `null` percentage, with a
-note; `surfaces_touch` is an exact triangle/triangle test so such shells that cross
-are still reported as intersecting.
+Volume is measured by solidifying with ray parity along the three axes (two of three
+must say inside, so the small holes real meshes have do not matter). By default all
+of a mesh's shapes go into ONE raster (`"union"`, occluder-solver's way): walls split
+into open pieces that close together get their volume (a cube of 6 separate plane
+shapes is a cube), but where two closed shapes of one mesh overlap, parity cancels
+and the shared part is lost. `"per_shape"` (Batch D's original) solidifies each shape
+alone and ORs them: no overlap loss, but split walls get no volume and a lone concave
+shell can be over-filled. `"hybrid"` ORs both. Measured on 300 loose multi-shape
+architecture meshes with solid-layer collision (visual / collision volume, p10 /
+median / p90; `real_solidify_modes`): union 0.76 / 1.00 / 1.09, per_shape 0.27 /
+0.85 / 1.15, hybrid 0.80 / 1.02 / 1.28 -- union is closest. Both meshes use one voxel
+size and one lattice. Meshes with no closed volume (a plane, an open shell) have
+volume 0 and a `null` percentage, with a note.
+
+`surfaces_touch` is an exact triangle/triangle test (so shells that cross without
+volume still count as intersecting), with a BVH broad phase over the overlap of the
+two world AABBs. After `max_tri_pairs` exact tests without finding a crossing it
+stops: `surfaces_touch` is then `null`, `surfaces_touch_capped` true, and a note
+says so (`intersects` then rests on the volume alone). `tri_pairs_tested` is the
+count run. Measured: the largest loose meshes (689k / 558k / 293k / 278k triangles)
+against each other or a nested copy resolve in under 0.35 s and 2,300 pairs at most;
+an adversarial case where every box overlaps (1,000 slivers x 21,000 triangles)
+reaches the 20 M default cap in 3.6 s (release).
 
 ### `intersect`
 
 ```
 { "geometry": "visual",
   "world_aabb_a": { "min": [0, 0, 0], "max": [0, 0, 0] }, "world_aabb_b": null,
-  "intersects": true, "surfaces_touch": true,
+  "intersects": true, "surfaces_touch": true, "surfaces_touch_capped": false,
+  "tri_pairs_tested": 0,
   "volume_a": 0.0, "volume_b": 0.0, "overlap_volume": 0.0,
   "pct_a_inside_b": 0.0, "pct_b_inside_a": 0.0,
   "voxel_size": 1.0,
   "error_estimate": { "method": "", "surface_voxels_a": 0, "surface_voxels_b": 0,
-                      "volume_voxels_a": 0, "volume_voxels_b": 0,
+                      "surface_voxels_overlap": 0, "volume_voxels_a": 0,
+                      "volume_voxels_b": 0, "overlap_voxels": 0,
+                      "volume_a_rel_error_pct": 0.0, "volume_b_rel_error_pct": 0.0,
                       "pct_a_inside_b_abs_error": 0.0, "pct_b_inside_a_abs_error": 0.0 },
   "notes": [ "" ],
   "visual": { }, "collision": { } }
@@ -506,10 +546,19 @@ are still reported as intersecting.
 
 With `"geometry": "both"` the top level is `{"geometry": "both", "visual": {...},
 "collision": {...}}`, each holding the keys above (without `geometry`). Volumes are
-game units cubed, percentages 0-100. `error_estimate` is a heuristic bound: volume
-is counted by voxel centres, so the boundary layer is uncertain by about half a
-voxel, i.e. `50 * surface_voxels / volume_voxels` percentage points. If a mesh has
-no geometry of the requested kind, `voxel_size` and `error_estimate` are `null`.
+game units cubed, percentages 0-100. `error_estimate`: volumes are counted by voxel
+centres, so each count is uncertain by about half its boundary layer (set voxels with
+a clear 6-neighbour). `volume_a_rel_error_pct = 50 * surface_voxels_a /
+volume_voxels_a`; `pct_a_inside_b_abs_error = 50 * (surface_voxels_overlap / n_a +
+overlap_voxels * surface_voxels_a / n_a^2)` points (first-order error of
+`overlap / n_a`), and likewise for b. It is a CONSERVATIVE bound, not a typical
+error. `error_estimate_covers_analytic_errors` checks it against exact volumes (a
+192 x 96 sphere pair at two offsets, a 256-gon prism cut in half by a box, cubes
+offset by half) at 16 / 32 / 64 voxels across and 4 lattice offsets each: never
+exceeded; actual / bound at most 0.22 and usually under 0.05. E.g. two r = 50
+spheres 40 apart at 64 voxels across: actual pct error 0.00-0.03 points, bound 3.84;
+at 16 across: 0.6-1.4 points, bound 13.8-14.1. If a mesh has no geometry of the
+requested kind, `voxel_size` and `error_estimate` are `null`.
 
 ## `nif_vbo` (Batch D, 1.3.0)
 

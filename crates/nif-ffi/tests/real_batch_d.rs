@@ -147,6 +147,178 @@ fn real_vbo_sweep() {
     assert!(meshes > 0);
 }
 
+const ID: Placement = Placement {
+    pos: [0.0; 3],
+    rot: [0.0; 3],
+    scale: 0.0,
+};
+
+fn volume(bytes: &[u8], opts: &str) -> Option<f64> {
+    intersect(bytes, &ID, bytes, &ID, opts).ok()?["volume_a"].as_f64()
+}
+
+/// Review of Batch D item 2: how should a multi-shape mesh be solidified?
+/// For loose architecture meshes with 2+ opaque visual shapes and solid-layer
+/// collision, compare each mode's visual volume with the collision volume
+/// (collision is authored as closed hulls round the same object, so it is the
+/// best reference real data offers).
+#[test]
+#[ignore = "reads the live Skyrim Data folder (SKYRIM_DATA_PATH)"]
+fn real_solidify_modes() {
+    let Some(files) = loose_meshes() else {
+        eprintln!("SKIP: SKYRIM_DATA_PATH not set");
+        return;
+    };
+    let want: usize = std::env::var("NIF_SWEEP_LIMIT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
+    let modes = ["per_shape", "union", "hybrid"];
+    // ratios[mode] = visual / collision
+    let mut ratios: Vec<Vec<f64>> = vec![Vec::new(); 3];
+    let mut shown = 0;
+    let mut used = 0;
+    for p in files.iter().filter(|p| {
+        let s = p.to_string_lossy().to_ascii_lowercase();
+        s.contains("\\architecture\\") || s.contains("/architecture/")
+    }) {
+        if used >= want {
+            break;
+        }
+        let Ok(bytes) = std::fs::read(p) else {
+            continue;
+        };
+        if bytes.len() > 4_000_000 {
+            continue;
+        }
+        let Ok(v) = vbo(&bytes, 0) else { continue };
+        let shapes = v.layout["shapes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["hidden"] == false && s["index_count"].as_u64().unwrap_or(0) > 0)
+            .count();
+        if shapes < 2 {
+            continue;
+        }
+        let Ok(c) = intersect(&bytes, &ID, &bytes, &ID, r#"{"geometry":"collision"}"#) else {
+            continue;
+        };
+        if c["notes"]
+            .as_array()
+            .is_some_and(|n| n.iter().any(|x| x.as_str().unwrap_or("").contains("no solid")))
+        {
+            continue;
+        }
+        let Some(cv) = c["volume_a"].as_f64().filter(|v| *v > 0.0) else {
+            continue;
+        };
+        let vols: Vec<f64> = modes
+            .iter()
+            .map(|m| volume(&bytes, &format!(r#"{{"solidify":"{m}"}}"#)).unwrap_or(0.0))
+            .collect();
+        used += 1;
+        for k in 0..3 {
+            ratios[k].push(vols[k] / cv);
+        }
+        if shown < 25 && (vols[0] - vols[1]).abs() > 0.05 * cv {
+            shown += 1;
+            eprintln!(
+                "  {:60} shapes {shapes:2} coll {cv:12.0}  per_shape {:5.2} union {:5.2} hybrid {:5.2}",
+                p.strip_prefix(std::env::var("SKYRIM_DATA_PATH").unwrap())
+                    .unwrap_or(p)
+                    .display(),
+                vols[0] / cv,
+                vols[1] / cv,
+                vols[2] / cv
+            );
+        }
+    }
+    eprintln!("{used} multi-shape architecture meshes with solid collision");
+    for (k, m) in modes.iter().enumerate() {
+        let r = &mut ratios[k];
+        r.sort_by(f64::total_cmp);
+        let q = |f: f64| r.get(((r.len() as f64 - 1.0) * f).round() as usize).copied();
+        let lost = r.iter().filter(|x| **x < 0.25).count();
+        let zero = r.iter().filter(|x| **x == 0.0).count();
+        let big = r.iter().filter(|x| **x > 4.0).count();
+        eprintln!(
+            "  {m:9}: visual/collision p10 {:.2} median {:.2} p90 {:.2}; < 0.25: {lost}, = 0: {zero}, > 4: {big}",
+            q(0.1).unwrap_or(f64::NAN),
+            q(0.5).unwrap_or(f64::NAN),
+            q(0.9).unwrap_or(f64::NAN)
+        );
+    }
+    assert!(used > 0);
+}
+
+/// Review of Batch D item 4: the heaviest `surfaces_touch` workloads real
+/// meshes produce. The biggest meshes of a sample, each against itself shrunk
+/// 2% about its centre (nested, never touching: the broad phase's worst case)
+/// and against the next biggest at the same spot.
+#[test]
+#[ignore = "reads the live Skyrim Data folder (SKYRIM_DATA_PATH)"]
+fn real_touch_worst_pairs() {
+    let Some(files) = loose_meshes() else {
+        eprintln!("SKIP: SKYRIM_DATA_PATH not set");
+        return;
+    };
+    let step = (files.len() / 3000).max(1);
+    let mut big: Vec<(usize, PathBuf)> = Vec::new();
+    for p in files.iter().step_by(step) {
+        let Ok(bytes) = std::fs::read(p) else {
+            continue;
+        };
+        let Ok(v) = vbo(&bytes, 0) else { continue };
+        let tris: usize = v.layout["shapes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["index_count"].as_u64().unwrap_or(0) as usize / 3)
+            .sum();
+        big.push((tris, p.clone()));
+    }
+    big.sort_by(|a, b| b.0.cmp(&a.0));
+    big.truncate(4);
+    for (i, (n, p)) in big.iter().enumerate() {
+        let a = std::fs::read(p).unwrap();
+        let r = intersect(&a, &ID, &a, &ID, "").unwrap();
+        let (mn, mx) = (&r["world_aabb_a"]["min"], &r["world_aabb_a"]["max"]);
+        let c: Vec<f32> = (0..3)
+            .map(|k| ((mn[k].as_f64().unwrap() + mx[k].as_f64().unwrap()) / 2.0) as f32)
+            .collect();
+        let s = 0.98f32;
+        let shrunk = Placement {
+            pos: [c[0] * (1.0 - s), c[1] * (1.0 - s), c[2] * (1.0 - s)],
+            rot: [0.0; 3],
+            scale: s,
+        };
+        let t0 = std::time::Instant::now();
+        let r = intersect(&a, &ID, &a, &shrunk, "").unwrap();
+        eprintln!(
+            "  {n:7} tris {:?}\n      vs itself shrunk 2%: touch {} capped {} pairs {} in {:?}",
+            p.file_name().unwrap(),
+            r["surfaces_touch"],
+            r["surfaces_touch_capped"],
+            r["tri_pairs_tested"],
+            t0.elapsed()
+        );
+        if let Some((m, q)) = big.get(i + 1) {
+            let b = std::fs::read(q).unwrap();
+            let t0 = std::time::Instant::now();
+            let r = intersect(&a, &ID, &b, &ID, "").unwrap();
+            eprintln!(
+                "      vs {:?} ({m} tris) at the origin: touch {} capped {} pairs {} in {:?}",
+                q.file_name().unwrap(),
+                r["surfaces_touch"],
+                r["surfaces_touch_capped"],
+                r["tri_pairs_tested"],
+                t0.elapsed()
+            );
+        }
+    }
+}
+
 fn find(files: &[PathBuf], needle: &str, max_len: u64) -> Option<PathBuf> {
     files
         .iter()
