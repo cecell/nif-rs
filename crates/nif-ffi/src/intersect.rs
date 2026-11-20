@@ -205,7 +205,10 @@ fn parse_options(json: &str) -> Result<Options, InspectError> {
             }
             "include" => {
                 let arr = v.as_array().ok_or_else(|| {
-                    bad(format!("include must be an array of: {}", CATEGORIES.join(", ")))
+                    bad(format!(
+                        "include must be an array of: {}",
+                        CATEGORIES.join(", ")
+                    ))
                 })?;
                 for x in arr {
                     let k = x
@@ -578,9 +581,7 @@ impl Bvh {
                 continue;
             }
             let axis = (0..3)
-                .max_by(|&x, &y| {
-                    (bb.max[x] - bb.min[x]).total_cmp(&(bb.max[y] - bb.min[y]))
-                })
+                .max_by(|&x, &y| (bb.max[x] - bb.min[x]).total_cmp(&(bb.max[y] - bb.min[y])))
                 .unwrap_or(0);
             let mid = (lo + hi) / 2;
             let key = |i: &u32| boxes[*i as usize].min[axis] + boxes[*i as usize].max[axis];
@@ -599,12 +600,7 @@ impl Bvh {
 /// Exact: does any triangle of `a` touch any triangle of `b`? Broad phase: a
 /// BVH over `b`'s triangles in the overlap region; at most `max_pairs` exact
 /// tests, then the answer is undetermined (`touch: None`) rather than slow.
-fn surfaces_touch(
-    a: &[Vec<Tri>],
-    b: &[Vec<Tri>],
-    region: &Box3,
-    max_pairs: u64,
-) -> Touch {
+fn surfaces_touch(a: &[Vec<Tri>], b: &[Vec<Tri>], region: &Box3, max_pairs: u64) -> Touch {
     let pick = |s: &[Vec<Tri>]| -> (Vec<Tri>, Vec<Box3>) {
         s.iter()
             .flatten()
@@ -848,10 +844,7 @@ fn compare(
             "surfaces_touch".into(),
             touch.touch.map_or(Value::Null, Value::Bool),
         ),
-        (
-            "surfaces_touch_capped".into(),
-            json!(touch.touch.is_none()),
-        ),
+        ("surfaces_touch_capped".into(), json!(touch.touch.is_none())),
         ("tri_pairs_tested".into(), json!(touch.pairs)),
         ("volume_a".into(), json!(na as f64 * v1)),
         ("volume_b".into(), json!(nb as f64 * v1)),

@@ -685,6 +685,21 @@ on skinned shapes left in bind space (`BIND_SKIN` or `NO_TRANSFORM`).
    `real_intersect_table_and_chair`). `nif-header` `solid` unit tests;
    `occluder-solver` `candidate_frames_are_deterministic_for_equal_weights` (fails with
    a `HashMap`) and the ignored `owner_vs_target` count.
+   Review additions (Opus, 2026-11-20): a cube of 6 separate plane shapes has its
+   volume (fails with per-shape solidifying), overlapping closed shapes document
+   union's loss, the five shape categories left out by default and each brought back
+   by `include` (alpha TEST alone still counts), the `surfaces_touch` pair cap exact
+   and flagged, the BVH pruning to neighbours, `error_estimate` against analytic
+   spheres / prisms / cubes, `c_smoke_fixture_and_expectations`; in `vbo.rs` a GPU
+   skinning pass from the layout reproducing the rest pose with non-identity skin
+   transforms, `skin` on NO_TRANSFORM skinned shapes, unit directions in every
+   space; in occluder-solver `collision_is_placed_by_the_owner_node` (owner !=
+   target). Ignored: `real_solidify_modes`, `real_touch_worst_pairs`,
+   `real_vbo_attribute_checks`, `surfaces_touch_default_cap_timing` (release).
+   **C ABI smoke**: `tests/c_smoke/build_and_run.bat` builds the release staticlib,
+   compiles `smoke.cpp` against `include/nif_api.h` with MSVC 14.44 `/MD /W4 /WX`,
+   links it with the native libs above and runs it on `cube.nif` (every export,
+   error paths, freeing); exit code 0 = PASS.
 
 1. `tests/sections.rs`: each section on synthetic NIFs (EXTRA_DATA and COLLISION
    included: every extra-data payload on SE and LE, strings with block + field, owner

@@ -185,7 +185,10 @@ fn real_vbo_attribute_checks() {
         ) else {
             continue;
         };
-        let bshapes = ins["bounds"]["shapes"].as_array().cloned().unwrap_or_default();
+        let bshapes = ins["bounds"]["shapes"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         for s in v.layout["shapes"].as_array().unwrap() {
             shapes += 1;
             let g = |k: &str| s[k].as_u64().unwrap() as usize;
@@ -230,7 +233,11 @@ fn real_vbo_attribute_checks() {
             if !ok && vc > 0 {
                 aabb_bad += 1;
                 if aabb_bad <= 5 {
-                    eprintln!("AABB mismatch {p:?} {} vs {:?}", s["name"], b.map(|b| &b["aabb"]));
+                    eprintln!(
+                        "AABB mismatch {p:?} {} vs {:?}",
+                        s["name"],
+                        b.map(|b| &b["aabb"])
+                    );
                 }
             }
             // 2. unit directions
@@ -259,7 +266,10 @@ fn real_vbo_attribute_checks() {
             };
             let uv = |i: usize| {
                 let o = vo + i * stride + ou;
-                [f64::from(f32_at(&v.blob, o)), f64::from(f32_at(&v.blob, o + 4))]
+                [
+                    f64::from(f32_at(&v.blob, o)),
+                    f64::from(f32_at(&v.blob, o + 4)),
+                ]
             };
             let idx = |k: usize| {
                 u32::from_le_bytes(v.blob[io + 4 * k..io + 4 * k + 4].try_into().unwrap()) as usize
@@ -270,7 +280,8 @@ fn real_vbo_attribute_checks() {
                 let (u0, u1, u2) = (uv(i0), uv(i1), uv(i2));
                 let e1 = [0, 1, 2].map(|k| p1[k] - p0[k]);
                 let e2 = [0, 1, 2].map(|k| p2[k] - p0[k]);
-                let (du1, dv1, du2, dv2) = (u1[0] - u0[0], u1[1] - u0[1], u2[0] - u0[0], u2[1] - u0[1]);
+                let (du1, dv1, du2, dv2) =
+                    (u1[0] - u0[0], u1[1] - u0[1], u2[0] - u0[0], u2[1] - u0[1]);
                 let det = du1 * dv2 - du2 * dv1;
                 if det.abs() < 1e-8 {
                     continue;
@@ -309,7 +320,9 @@ fn real_vbo_attribute_checks() {
             }
         }
     }
-    eprintln!("{shapes} shapes; AABB vs BOUNDS mismatches: {aabb_bad}; non-unit directions {nonunit} of {dirs}");
+    eprintln!(
+        "{shapes} shapes; AABB vs BOUNDS mismatches: {aabb_bad}; non-unit directions {nonunit} of {dirs}"
+    );
     eprintln!(
         "{tris_seen} textured triangles: |cos| > 0.9 -- tangent~dP/du {} tangent~dP/dv {} bitangent~dP/du {} bitangent~dP/dv {}; bitangent.dP/du sign + {} - {}; tangent.dP/dv sign + {} - {}",
         follow[0], follow[1], follow[2], follow[3], sign[0], sign[1], sign[2], sign[3]
@@ -375,10 +388,10 @@ fn real_solidify_modes() {
         let Ok(c) = intersect(&bytes, &ID, &bytes, &ID, r#"{"geometry":"collision"}"#) else {
             continue;
         };
-        if c["notes"]
-            .as_array()
-            .is_some_and(|n| n.iter().any(|x| x.as_str().unwrap_or("").contains("no solid")))
-        {
+        if c["notes"].as_array().is_some_and(|n| {
+            n.iter()
+                .any(|x| x.as_str().unwrap_or("").contains("no solid"))
+        }) {
             continue;
         }
         let Some(cv) = c["volume_a"].as_f64().filter(|v| *v > 0.0) else {
@@ -409,7 +422,10 @@ fn real_solidify_modes() {
     for (k, m) in modes.iter().enumerate() {
         let r = &mut ratios[k];
         r.sort_by(f64::total_cmp);
-        let q = |f: f64| r.get(((r.len() as f64 - 1.0) * f).round() as usize).copied();
+        let q = |f: f64| {
+            r.get(((r.len() as f64 - 1.0) * f).round() as usize)
+                .copied()
+        };
         let lost = r.iter().filter(|x| **x < 0.25).count();
         let zero = r.iter().filter(|x| **x == 0.0).count();
         let big = r.iter().filter(|x| **x > 4.0).count();

@@ -371,7 +371,9 @@ fn transparent_decal_hidden_and_marker_shapes_are_left_out_by_default() {
         );
     }
     near(
-        vol(r#"{"voxel": 4, "include": ["alpha_blend", "effect_shader", "decal", "hidden", "editor_marker"]}"#),
+        vol(
+            r#"{"voxel": 4, "include": ["alpha_blend", "effect_shader", "decal", "hidden", "editor_marker"]}"#,
+        ),
         5.0 * cube_v,
         1.0,
         "everything included",
@@ -383,7 +385,10 @@ fn transparent_decal_hidden_and_marker_shapes_are_left_out_by_default() {
         b
     };
     near(
-        f(&run(&tested, &ID, &tested, &ID, r#"{"voxel": 4}"#), "volume_a"),
+        f(
+            &run(&tested, &ID, &tested, &ID, r#"{"voxel": 4}"#),
+            "volume_a",
+        ),
         2.0 * cube_v,
         1.0,
         "alpha test counts",
@@ -417,22 +422,10 @@ fn a_cube_of_six_plane_shapes_has_its_volume() {
     let r = run(&m, &ID, &c, &ID, r#"{"voxel": 4}"#);
     near(f(&r, "volume_a"), cube_v, 1.0, "union (default)");
     near(f(&r, "pct_a_inside_b"), 100.0, 0.01, "pct");
-    let r = run(
-        &m,
-        &ID,
-        &c,
-        &ID,
-        r#"{"voxel": 4, "solidify": "hybrid"}"#,
-    );
+    let r = run(&m, &ID, &c, &ID, r#"{"voxel": 4, "solidify": "hybrid"}"#);
     near(f(&r, "volume_a"), cube_v, 1.0, "hybrid");
     // per_shape is the Batch D behaviour, kept as an option: no volume.
-    let r = run(
-        &m,
-        &ID,
-        &c,
-        &ID,
-        r#"{"voxel": 4, "solidify": "per_shape"}"#,
-    );
+    let r = run(&m, &ID, &c, &ID, r#"{"voxel": 4, "solidify": "per_shape"}"#);
     assert_eq!(f(&r, "volume_a"), 0.0, "{r}");
 }
 
@@ -453,7 +446,13 @@ fn overlapping_closed_shapes_union_loses_the_shared_part() {
     );
     let vol = |s: &str| {
         f(
-            &run(&m, &ID, &m, &ID, &format!(r#"{{"voxel": 4, "solidify": "{s}"}}"#)),
+            &run(
+                &m,
+                &ID,
+                &m,
+                &ID,
+                &format!(r#"{{"voxel": 4, "solidify": "{s}"}}"#),
+            ),
             "volume_a",
         )
     };
@@ -472,7 +471,11 @@ fn sliver_meshes(n_a: usize, n_b: usize) -> (Vec<u8>, Vec<u8>) {
     for k in 0..n_a {
         let d = k as f32 * 1e-3;
         let i = va.len() as u16;
-        va.extend([[0.0, d, 0.5], [100.0, 100.0 + d, 0.5], [100.0, 100.0 + d + 1e-2, 0.5]]);
+        va.extend([
+            [0.0, d, 0.5],
+            [100.0, 100.0 + d, 0.5],
+            [100.0, 100.0 + d + 1e-2, 0.5],
+        ]);
         ta.push([i, i + 1, i + 2]);
     }
     let mut vb = Vec::new();
@@ -575,7 +578,11 @@ fn uv_sphere(r: f32, seg: usize, rings: usize) -> Vec<u8> {
         let th = std::f32::consts::PI * i as f32 / rings as f32;
         for j in 0..seg {
             let ph = std::f32::consts::TAU * j as f32 / seg as f32;
-            v.push([r * th.sin() * ph.cos(), r * th.sin() * ph.sin(), r * th.cos()]);
+            v.push([
+                r * th.sin() * ph.cos(),
+                r * th.sin() * ph.sin(),
+                r * th.cos(),
+            ]);
         }
     }
     v.push([0.0, 0.0, -r]);
@@ -688,7 +695,11 @@ fn error_estimate_covers_analytic_errors() {
             a: sph.clone(),
             b: sph.clone(),
             b_at: [23.0, 17.0, 9.0],
-            exact: (v_sph, v_sph, lens((23.0f64 * 23.0 + 17.0 * 17.0 + 81.0).sqrt())),
+            exact: (
+                v_sph,
+                v_sph,
+                lens((23.0f64 * 23.0 + 17.0 * 17.0 + 81.0).sqrt()),
+            ),
             size: 100.0,
         },
         Case {
@@ -709,11 +720,18 @@ fn error_estimate_covers_analytic_errors() {
         },
     ];
     let mut worst_ratio = 0.0f64;
-    eprintln!("case | voxels across | offset | pct_a err / bound | pct_b err / bound | vol_a err% / bound%");
+    eprintln!(
+        "case | voxels across | offset | pct_a err / bound | pct_b err / bound | vol_a err% / bound%"
+    );
     for c in &cases {
         for across in [16.0f32, 32.0, 64.0] {
             let h = c.size / across;
-            for off in [[0.0f32, 0.0, 0.0], [0.13, 0.37, 0.71], [0.5, 0.5, 0.5], [0.91, 0.04, 0.48]] {
+            for off in [
+                [0.0f32, 0.0, 0.0],
+                [0.13, 0.37, 0.71],
+                [0.5, 0.5, 0.5],
+                [0.91, 0.04, 0.48],
+            ] {
                 let shift = off.map(|o| o * h);
                 let pa = at(shift);
                 let pb = at([0, 1, 2].map(|k| c.b_at[k] + shift[k]));
@@ -734,7 +752,11 @@ fn error_estimate_covers_analytic_errors() {
                     "{} | {across} | {off:?} | {got_a:.3} / {ba:.3} | {got_b:.3} / {bb:.3} | {got_v:.3} / {bv:.3}",
                     c.name
                 );
-                for (g, bnd, what) in [(got_a, ba, "pct_a"), (got_b, bb, "pct_b"), (got_v, bv, "vol_a")] {
+                for (g, bnd, what) in [
+                    (got_a, ba, "pct_a"),
+                    (got_b, bb, "pct_b"),
+                    (got_v, bv, "vol_a"),
+                ] {
                     assert!(
                         g <= bnd,
                         "{}: {what} error {g} exceeds the reported bound {bnd} (voxel {h}, offset {off:?})",
@@ -762,7 +784,11 @@ fn c_smoke_fixture_and_expectations() {
     if !path.exists() {
         std::fs::write(&path, &c).unwrap();
     }
-    assert_eq!(std::fs::read(&path).expect("fixture"), c, "cube.nif is stale");
+    assert_eq!(
+        std::fs::read(&path).expect("fixture"),
+        c,
+        "cube.nif is stale"
+    );
     let s = |p: *mut std::os::raw::c_char| {
         // SAFETY: a NUL-terminated string from the library.
         unsafe { CStr::from_ptr(p).to_str().unwrap().to_owned() }
