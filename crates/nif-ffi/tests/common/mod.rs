@@ -1,6 +1,8 @@
 //! Synthetic Skyrim NIF builder shared by the integration tests.
 #![allow(dead_code)]
 
+pub mod extra;
+
 pub struct Blk {
     pub ty: &'static str,
     pub body: Vec<u8>,

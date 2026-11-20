@@ -227,6 +227,355 @@ fn real_meshes_inspect_without_error() {
     );
 }
 
+/// Every loose mesh with EXTRA_DATA | COLLISION: counts per extra-data type,
+/// per Havok block type, unknown types, decode errors, rigid-body layout
+/// proofs, owner / target disagreements, and the LE-shaped collision objects
+/// next to the visual bounds. Asserts no extra-data decode error, every rigid
+/// body ends exactly at its block end, every BSValueNode decodes, and every
+/// PARSE error is one of `NIF_SWEEP_MAX_PARSE` (the 4 damaged
+/// `meshes\ddlust\*_1.nif`).
+/// `cargo test -p nif-ffi --release --test real_meshes -- --ignored --nocapture extra_data_and_collision`
+#[test]
+#[ignore = "reads the live Skyrim Data folder (SKYRIM_DATA_PATH)"]
+fn real_meshes_extra_data_and_collision_sweep() {
+    use nif_ffi::inspect::{WHAT_BOUNDS, WHAT_COLLISION, WHAT_EXTRA_DATA, code, inspect};
+    use std::collections::BTreeMap;
+    let Some(files) = loose_meshes() else {
+        eprintln!("SKIP: SKYRIM_DATA_PATH not set");
+        return;
+    };
+    let limit: usize = std::env::var("NIF_SWEEP_LIMIT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(usize::MAX);
+    // 4 = the damaged `meshes\ddlust\*_1.nif` files of the director's install.
+    let max_parse: usize = std::env::var("NIF_SWEEP_MAX_PARSE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4);
+    let step = (files.len() / limit.max(1)).max(1);
+    let t0 = std::time::Instant::now();
+    let mut checked = 0usize;
+    let mut parse_errors = Vec::new();
+    let mut other_errors = Vec::new();
+    let mut extra_types: BTreeMap<String, usize> = BTreeMap::new();
+    let mut extra_kinds_unknown: BTreeMap<String, usize> = BTreeMap::new();
+    let mut extra_errors: Vec<String> = Vec::new();
+    let mut ownerless_extra = 0usize;
+    let mut bhk_types: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unknown_bhk: BTreeMap<String, usize> = BTreeMap::new();
+    let mut shape_types: BTreeMap<String, usize> = BTreeMap::new();
+    let mut undecoded_shapes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut constraint_types: BTreeMap<String, usize> = BTreeMap::new();
+    let mut constraint_errors = 0usize;
+    let mut unsupported_notes: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut objects, mut bodies, mut bodies_no_dyn, mut bodies_trailing) = (0, 0, 0, 0);
+    let (mut owner_ne_target, mut no_owner, mut tris) = (0usize, 0usize, 0usize);
+    let (mut value_nodes_typed, mut addon_nodes) = (0usize, 0usize);
+    let mut furniture_files = 0usize;
+    let mut le_shape_objects: Vec<String> = Vec::new();
+    let mut materials_seen: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut files_with_collision = 0usize;
+    for p in files.iter().step_by(step) {
+        let Ok(bytes) = std::fs::read(p) else {
+            continue;
+        };
+        checked += 1;
+        let v = match inspect(&bytes, WHAT_EXTRA_DATA | WHAT_COLLISION) {
+            Ok(v) => v,
+            Err(e) => {
+                if e.code == code::PARSE {
+                    parse_errors.push(format!("{}: {}", p.display(), e.message));
+                } else if e.code != code::UNSUPPORTED_FORMAT {
+                    other_errors.push(format!("{}: code {} {}", p.display(), e.code, e.message));
+                }
+                continue;
+            }
+        };
+        let nif = NifFile::from_bytes(&bytes, "").unwrap();
+        // ---- extra data
+        let e = &v["extra_data"];
+        for b in e["blocks"].as_array().unwrap() {
+            let ty = b["type"].as_str().unwrap().to_string();
+            *extra_types.entry(ty.clone()).or_default() += 1;
+            if b["payload"]["kind"] == "unknown" {
+                *extra_kinds_unknown.entry(ty.clone()).or_default() += 1;
+            }
+            if !b["error"].is_null() {
+                extra_errors.push(format!(
+                    "{}: block {} {ty}: {}",
+                    p.display(),
+                    b["block"],
+                    b["error"]
+                ));
+            }
+            if b["owners"].as_array().unwrap().is_empty() {
+                ownerless_extra += 1;
+            }
+        }
+        value_nodes_typed += (0..nif.blocks.len())
+            .filter(|&i| nif.block_type_name(i) == Some("BSValueNode"))
+            .count();
+        addon_nodes += e["addon_nodes"].as_array().unwrap().len();
+        if !e["furniture_markers"].as_array().unwrap().is_empty() {
+            furniture_files += 1;
+        }
+        // ---- collision
+        for i in 0..nif.blocks.len() {
+            if let Some(t) = nif.block_type_name(i)
+                && (t.starts_with("bhk") || t.starts_with("hk"))
+            {
+                *bhk_types.entry(t.to_string()).or_default() += 1;
+            }
+        }
+        let c = &v["collision"];
+        for u in c["unknown_blocks"].as_array().unwrap() {
+            *unknown_bhk
+                .entry(u["type"].as_str().unwrap().to_string())
+                .or_default() += 1;
+        }
+        for k in c["constraints"].as_array().unwrap() {
+            *constraint_types
+                .entry(k["type"].as_str().unwrap().to_string())
+                .or_default() += 1;
+            if !k["error"].is_null() {
+                constraint_errors += 1;
+            }
+        }
+        tris += c["triangle_count"].as_u64().unwrap() as usize;
+        let col = nif.collision();
+        if !col.objects.is_empty() {
+            files_with_collision += 1;
+        }
+        for (o, oj) in col.objects.iter().zip(c["objects"].as_array().unwrap()) {
+            objects += 1;
+            match o.owner_matches_target {
+                Some(false) => owner_ne_target += 1,
+                None if o.owner.is_none() => no_owner += 1,
+                _ => {}
+            }
+            if let Some(b) = &o.body {
+                bodies += 1;
+                match &b.dynamics {
+                    None => bodies_no_dyn += 1,
+                    Some(d) if d.trailing_bytes != 0 => bodies_trailing += 1,
+                    _ => {}
+                }
+            }
+            for line in &o.unsupported {
+                let class: String = line
+                    .chars()
+                    .filter(|c| !c.is_ascii_digit() && *c != '#')
+                    .collect();
+                *unsupported_notes.entry(class).or_default() += 1;
+            }
+            fn walk(
+                n: &serde_json::Value,
+                shapes: &mut BTreeMap<String, usize>,
+                undecoded: &mut BTreeMap<String, usize>,
+            ) {
+                let ty = n["type"].as_str().unwrap().to_string();
+                *shapes.entry(ty.clone()).or_default() += 1;
+                if n["decoded"] == false {
+                    *undecoded.entry(ty).or_default() += 1;
+                }
+                for ch in n["children"].as_array().unwrap() {
+                    walk(ch, shapes, undecoded);
+                }
+            }
+            if !oj["shape_tree"].is_null() {
+                walk(&oj["shape_tree"], &mut shape_types, &mut undecoded_shapes);
+            }
+            for m in oj["materials"].as_array().unwrap() {
+                if let Some(id) = m["material"].as_u64() {
+                    *materials_seen.entry(id as u32).or_default() +=
+                        m["triangles"].as_u64().unwrap() as usize;
+                }
+            }
+            let le = o.shape_kinds.iter().any(|k| {
+                matches!(
+                    k.as_str(),
+                    "bhkNiTriStripsShape" | "bhkPackedNiTriStripsShape" | "bhkMultiSphereShape"
+                )
+            });
+            if le {
+                let vis = inspect(&bytes, WHAT_BOUNDS).ok();
+                le_shape_objects.push(format!(
+                    "{} obj #{} kinds {:?}: collision aabb {} / {}  visual aabb {}",
+                    p.display(),
+                    o.block,
+                    o.shape_kinds,
+                    oj["aabb"]["min"],
+                    oj["aabb"]["max"],
+                    vis.map(|j| format!(
+                        "{} / {}",
+                        j["bounds"]["aabb"]["min"], j["bounds"]["aabb"]["max"]
+                    ))
+                    .unwrap_or_default()
+                ));
+            }
+        }
+    }
+    eprintln!(
+        "checked {checked} of {} loose meshes in {:.1}s; {files_with_collision} with collision objects",
+        files.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    eprintln!("extra-data blocks by type: {extra_types:?}");
+    eprintln!("  of which decoded only as 'unknown' (type, count): {extra_kinds_unknown:?}");
+    eprintln!(
+        "  extra-data blocks with no owner: {ownerless_extra}; decode errors: {}",
+        extra_errors.len()
+    );
+    eprintln!(
+        "BSValueNode blocks: {value_nodes_typed}, reported addon nodes: {addon_nodes}; files with furniture markers: {furniture_files}"
+    );
+    eprintln!("Havok block types in files (count): {bhk_types:?}");
+    eprintln!("Havok block types NOT recognised (count): {unknown_bhk:?}");
+    eprintln!("shape tree node types (count): {shape_types:?}");
+    eprintln!("shape types not decoded (count): {undecoded_shapes:?}");
+    eprintln!("constraints: {constraint_types:?}, decode errors {constraint_errors}");
+    eprintln!(
+        "collision objects {objects}, rigid bodies {bodies} (without dynamics {bodies_no_dyn}, with trailing bytes {bodies_trailing}), triangles {tris}; owner != target {owner_ne_target}, no owner {no_owner}"
+    );
+    eprintln!("distinct Havok material ids seen: {}", materials_seen.len());
+    eprintln!("unsupported notes (class: count): {unsupported_notes:?}");
+    eprintln!("objects using LE shapes: {}", le_shape_objects.len());
+    for l in &le_shape_objects {
+        eprintln!("  {l}");
+    }
+    for e in parse_errors.iter().chain(&other_errors) {
+        eprintln!("ERROR: {e}");
+    }
+    for e in extra_errors.iter().take(20) {
+        eprintln!("EXTRA ERROR: {e}");
+    }
+    assert!(other_errors.is_empty(), "{other_errors:?}");
+    assert!(
+        parse_errors.len() <= max_parse,
+        "{} PARSE errors, NIF_SWEEP_MAX_PARSE={max_parse}",
+        parse_errors.len()
+    );
+    assert!(
+        extra_errors.is_empty(),
+        "{} extra-data decode errors",
+        extra_errors.len()
+    );
+    assert_eq!(
+        bodies_no_dyn, 0,
+        "a real rigid body is too short for its dynamics"
+    );
+    assert_eq!(
+        bodies_trailing, 0,
+        "a real rigid body has bytes after its last field"
+    );
+    assert_eq!(constraint_errors, 0);
+    assert_eq!(
+        value_nodes_typed, addon_nodes,
+        "a BSValueNode failed to decode"
+    );
+}
+
+/// Plausibility of decoded values on real files: furniture positions, inventory
+/// markers on weapons, rigid-body dynamics by layer. Prints only; the asserts
+/// are the coarse "this is clearly the right field" checks.
+/// `cargo test -p nif-ffi --release --test real_meshes -- --ignored --nocapture plausibility`
+#[test]
+#[ignore = "reads the live Skyrim Data folder (SKYRIM_DATA_PATH)"]
+fn real_values_plausibility() {
+    use nif_header::collision::layer_name;
+    use nif_header::extra_data::ExtraDataPayload;
+    use std::collections::BTreeMap;
+    let Some(files) = loose_meshes() else {
+        eprintln!("SKIP: SKYRIM_DATA_PATH not set");
+        return;
+    };
+    let (mut furn_shown, mut inv_shown) = (0, 0);
+    let (mut headings, mut heading_out_of_range) = (0usize, 0usize);
+    let mut anim: BTreeMap<u16, usize> = BTreeMap::new();
+    let mut zooms: Vec<f32> = Vec::new();
+    // per layer: (bodies, mass == 0, friction values)
+    let mut by_layer: BTreeMap<&str, (usize, usize, Vec<f32>)> = BTreeMap::new();
+    for p in &files {
+        let Ok(bytes) = std::fs::read(p) else {
+            continue;
+        };
+        let Ok(nif) = NifFile::from_bytes(&bytes, "") else {
+            continue;
+        };
+        let lower = p.to_string_lossy().to_lowercase();
+        for b in nif.extra_data().blocks {
+            match &b.payload {
+                ExtraDataPayload::FurnitureMarker { positions } => {
+                    for q in positions {
+                        headings += 1;
+                        let in_range = q.heading.abs() <= 2.0 * std::f32::consts::PI + 1e-3;
+                        if !in_range {
+                            heading_out_of_range += 1;
+                            eprintln!("HEADING {} {}: {}", p.display(), b.block, q.heading);
+                        }
+                        *anim.entry(q.animation_type).or_default() += 1;
+                    }
+                    if furn_shown < 4 {
+                        furn_shown += 1;
+                        eprintln!("FURN {}: {positions:?}", p.display());
+                    }
+                }
+                ExtraDataPayload::InvMarker { rotation, zoom } => {
+                    zooms.push(*zoom);
+                    if lower.contains("\\weapons\\") && inv_shown < 4 {
+                        inv_shown += 1;
+                        eprintln!("INV {}: rotation {rotation:?} zoom {zoom}", p.display());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for o in nif.collision().objects {
+            let Some(rb) = o.body else { continue };
+            let Some(d) = rb.dynamics else { continue };
+            let e = by_layer.entry(layer_name(rb.layer)).or_default();
+            e.0 += 1;
+            if d.mass == 0.0 {
+                e.1 += 1;
+            }
+            e.2.push(d.friction);
+        }
+    }
+    zooms.sort_by(f32::total_cmp);
+    eprintln!(
+        "furniture positions {headings}, |heading| > 2pi {heading_out_of_range}, animation types {anim:?}"
+    );
+    eprintln!(
+        "inv markers {}: zoom min {:?} median {:?} max {:?}",
+        zooms.len(),
+        zooms.first(),
+        zooms.get(zooms.len() / 2),
+        zooms.last()
+    );
+    for (layer, (n, m0, fr)) in &mut by_layer {
+        fr.sort_by(f32::total_cmp);
+        eprintln!(
+            "layer {layer}: bodies {n}, mass 0: {m0}, friction median {:?}",
+            fr.get(fr.len() / 2)
+        );
+    }
+    // Measured 2026-11-20: 12 of 1,093 positions exceed 2 pi, all in one mod
+    // (Campfire: `_camp_*campfirebase.nif`, `CampDummy.nif`) whose author
+    // stored DEGREES (30, 20.6, 160.35). The field is radians everywhere else.
+    assert!(
+        heading_out_of_range * 50 < headings,
+        "heading is not radians: {heading_out_of_range} of {headings}"
+    );
+    let st = &by_layer["STATIC"];
+    assert!(
+        st.1 * 10 >= st.0 * 9,
+        "static bodies should be massless: {} of {}",
+        st.1,
+        st.0
+    );
+}
+
 /// Rotation as a true row-major matrix (`x' = r0*x + r1*y + r2*z`).
 #[derive(Clone, Copy, Debug)]
 struct Xf {
