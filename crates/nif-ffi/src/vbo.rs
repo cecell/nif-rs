@@ -87,7 +87,8 @@ enum DirXf {
 
 fn dir_apply(d: &DirXf, s: &NifShapeBlock, i: usize, v: [f32; 3]) -> [f32; 3] {
     match d {
-        DirXf::None => v,
+        // Still re-normalised: the stored bytes are quantised (|n| != 1).
+        DirXf::None => norm(v),
         DirXf::Rot(x) => norm(rot_apply(&x.rot, v)),
         DirXf::Skin(mats, weighted) => {
             let first = |v| norm(rot_apply(&mats[0].rot, v));
@@ -437,7 +438,9 @@ pub fn vbo(buf: &[u8], flags: u32) -> Result<Vbo, InspectError> {
                 p.world.as_ref().map_or(Value::Null, xf_json),
             );
         }
-        if bind_skin {
+        // A skinned shape left in bind space (BIND_SKIN, or NO_TRANSFORM) is
+        // placed by its bones, so the layout must carry them.
+        if p.skinned && raw_space {
             obj.insert("skin".into(), skin_json(&nif, s, &walk.world));
         }
         shapes_out.push(e);

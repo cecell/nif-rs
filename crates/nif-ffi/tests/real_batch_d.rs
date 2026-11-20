@@ -147,6 +147,177 @@ fn real_vbo_sweep() {
     assert!(meshes > 0);
 }
 
+fn f32_at(b: &[u8], o: usize) -> f32 {
+    f32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+/// Review of Batch D item 6, over a sample of loose meshes:
+/// - default-placement positions give exactly BOUNDS' per-shape AABB;
+/// - rotated normals / tangents / bitangents are unit length;
+/// - which stored field follows the UV derivative: per triangle, dP/du and
+///   dP/dv from positions + UVs, against the vertex-averaged attributes.
+#[test]
+#[ignore = "reads the live Skyrim Data folder (SKYRIM_DATA_PATH)"]
+fn real_vbo_attribute_checks() {
+    let Some(files) = loose_meshes() else {
+        eprintln!("SKIP: SKYRIM_DATA_PATH not set");
+        return;
+    };
+    let want: usize = std::env::var("NIF_SWEEP_LIMIT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1000);
+    let step = (files.len() / want.max(1)).max(1);
+    let all = VBO_NORMAL | VBO_UV | VBO_TANGENT | VBO_BITANGENT;
+    let (mut shapes, mut aabb_bad, mut nonunit, mut dirs) = (0usize, 0usize, 0usize, 0usize);
+    // [tangent~dPdu, tangent~dPdv, bitangent~dPdu, bitangent~dPdv], |cos| > 0.9
+    let mut follow = [0usize; 4];
+    // signs when they follow: [bitangent.dPdu +, -, tangent.dPdv +, -]
+    let mut sign = [0usize; 4];
+    let mut tris_seen = 0usize;
+    for p in files.iter().step_by(step).take(want) {
+        let Ok(bytes) = std::fs::read(p) else {
+            continue;
+        };
+        let (Ok(v), Ok(ins)) = (
+            vbo(&bytes, all),
+            nif_ffi::inspect::inspect(&bytes, nif_ffi::inspect::WHAT_BOUNDS),
+        ) else {
+            continue;
+        };
+        let bshapes = ins["bounds"]["shapes"].as_array().cloned().unwrap_or_default();
+        for s in v.layout["shapes"].as_array().unwrap() {
+            shapes += 1;
+            let g = |k: &str| s[k].as_u64().unwrap() as usize;
+            let (vo, vc, stride, io, ic) = (
+                g("vertex_offset"),
+                g("vertex_count"),
+                g("stride"),
+                g("index_offset"),
+                g("index_count"),
+            );
+            let attrs = s["attributes"].as_array().unwrap();
+            let off = |n: &str| {
+                attrs
+                    .iter()
+                    .find(|a| a["name"] == n && a["present"] == true)
+                    .map(|a| a["offset"].as_u64().unwrap() as usize)
+            };
+            let v3 = |i: usize, o: usize| {
+                [0, 1, 2].map(|k| f64::from(f32_at(&v.blob, vo + i * stride + o + 4 * k)))
+            };
+            // 1. AABB vs BOUNDS
+            let mut mn = [f64::INFINITY; 3];
+            let mut mx = [f64::NEG_INFINITY; 3];
+            for i in 0..vc {
+                let q = v3(i, 0);
+                for k in 0..3 {
+                    mn[k] = mn[k].min(q[k]);
+                    mx[k] = mx[k].max(q[k]);
+                }
+            }
+            let b = bshapes.iter().find(|x| x["block"] == s["block"]);
+            let ok = b.is_some_and(|b| {
+                (0..3).all(|k| {
+                    let (bm, bx) = (
+                        b["aabb"]["min"][k].as_f64().unwrap_or(f64::NAN),
+                        b["aabb"]["max"][k].as_f64().unwrap_or(f64::NAN),
+                    );
+                    (bm - mn[k]).abs() <= 1e-3 * (1.0 + bm.abs())
+                        && (bx - mx[k]).abs() <= 1e-3 * (1.0 + bx.abs())
+                })
+            });
+            if !ok && vc > 0 {
+                aabb_bad += 1;
+                if aabb_bad <= 5 {
+                    eprintln!("AABB mismatch {p:?} {} vs {:?}", s["name"], b.map(|b| &b["aabb"]));
+                }
+            }
+            // 2. unit directions
+            for name in ["normal", "tangent", "bitangent"] {
+                if let Some(o) = off(name) {
+                    for i in 0..vc {
+                        let d = v3(i, o);
+                        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                        dirs += 1;
+                        if (l - 1.0).abs() > 1e-3 && l > 1e-9 {
+                            nonunit += 1;
+                            if nonunit <= 3 {
+                                eprintln!(
+                                    "non-unit {name} |{l}| {p:?} {} placement {} skinned {}",
+                                    s["name"], s["placement"], s["skinned"]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // 3. tangent frame vs UV derivatives
+            let (Some(ou), Some(ot), Some(ob)) = (off("uv"), off("tangent"), off("bitangent"))
+            else {
+                continue;
+            };
+            let uv = |i: usize| {
+                let o = vo + i * stride + ou;
+                [f64::from(f32_at(&v.blob, o)), f64::from(f32_at(&v.blob, o + 4))]
+            };
+            let idx = |k: usize| {
+                u32::from_le_bytes(v.blob[io + 4 * k..io + 4 * k + 4].try_into().unwrap()) as usize
+            };
+            for t in (0..ic / 3).step_by(7) {
+                let (i0, i1, i2) = (idx(3 * t), idx(3 * t + 1), idx(3 * t + 2));
+                let (p0, p1, p2) = (v3(i0, 0), v3(i1, 0), v3(i2, 0));
+                let (u0, u1, u2) = (uv(i0), uv(i1), uv(i2));
+                let e1 = [0, 1, 2].map(|k| p1[k] - p0[k]);
+                let e2 = [0, 1, 2].map(|k| p2[k] - p0[k]);
+                let (du1, dv1, du2, dv2) = (u1[0] - u0[0], u1[1] - u0[1], u2[0] - u0[0], u2[1] - u0[1]);
+                let det = du1 * dv2 - du2 * dv1;
+                if det.abs() < 1e-8 {
+                    continue;
+                }
+                let dpdu = [0, 1, 2].map(|k| (e1[k] * dv2 - e2[k] * dv1) / det);
+                let dpdv = [0, 1, 2].map(|k| (e2[k] * du1 - e1[k] * du2) / det);
+                let avg = |o: usize| {
+                    let (a, b, c) = (v3(i0, o), v3(i1, o), v3(i2, o));
+                    [0, 1, 2].map(|k| a[k] + b[k] + c[k])
+                };
+                let cos = |a: [f64; 3], b: [f64; 3]| {
+                    let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                    let l = (a.iter().map(|x| x * x).sum::<f64>()
+                        * b.iter().map(|x| x * x).sum::<f64>())
+                    .sqrt();
+                    if l > 1e-12 { d / l } else { 0.0 }
+                };
+                let (ta, ba) = (avg(ot), avg(ob));
+                tris_seen += 1;
+                for (k, (a, d)) in [(ta, dpdu), (ta, dpdv), (ba, dpdu), (ba, dpdv)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if cos(a, d).abs() > 0.9 {
+                        follow[k] += 1;
+                    }
+                }
+                let c = cos(ba, dpdu);
+                if c.abs() > 0.9 {
+                    sign[usize::from(c < 0.0)] += 1;
+                }
+                let c = cos(ta, dpdv);
+                if c.abs() > 0.9 {
+                    sign[2 + usize::from(c < 0.0)] += 1;
+                }
+            }
+        }
+    }
+    eprintln!("{shapes} shapes; AABB vs BOUNDS mismatches: {aabb_bad}; non-unit directions {nonunit} of {dirs}");
+    eprintln!(
+        "{tris_seen} textured triangles: |cos| > 0.9 -- tangent~dP/du {} tangent~dP/dv {} bitangent~dP/du {} bitangent~dP/dv {}; bitangent.dP/du sign + {} - {}; tangent.dP/dv sign + {} - {}",
+        follow[0], follow[1], follow[2], follow[3], sign[0], sign[1], sign[2], sign[3]
+    );
+    assert_eq!(aabb_bad, 0);
+    assert_eq!(nonunit, 0);
+}
+
 const ID: Placement = Placement {
     pos: [0.0; 3],
     rot: [0.0; 3],

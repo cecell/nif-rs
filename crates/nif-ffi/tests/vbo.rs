@@ -340,6 +340,165 @@ fn skinned_rest_pose_and_bind_skin() {
     );
 }
 
+/// `weighted_skin_mesh` with NON-identity skin transforms: overall Rz90 +
+/// t(1,2,3), Bone1 skin-to-bone Rx90 + t(0,5,0), Bone2 t(7,0,0) scale 2.
+fn skewed_skin_mesh() -> Vec<u8> {
+    use common::{skin_data, skin_instance, skinned_shape};
+    const ROT_X90: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0];
+    let blocks = vec![
+        node(0, 0, [100.0, 0.0, 0.0], IDENT_ROT, 1.0, &[1, 2, 3]),
+        node(1, 0, [0.0, 0.0, 50.0], ROT_Z90, 1.0, &[]),
+        skinned_shape(
+            2,
+            &[
+                ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0, 0, 0, 0]),
+                ([0.0, 2.0, 3.0], [0.25, 0.75, 0.0, 0.0], [0, 1, 0, 0]),
+                ([4.0, -1.0, 2.0], [0.0, 1.0, 0.0, 0.0], [0, 1, 0, 0]),
+            ],
+            4,
+        ),
+        node(3, 0, [0.0, 0.0, -50.0], ROT_X90, 1.0, &[]),
+        skin_instance(5, 0, &[1, 3]),
+        skin_data(
+            (ROT_Z90, [1.0, 2.0, 3.0], 1.0),
+            &[
+                (ROT_X90, [0.0, 5.0, 0.0], 1.0),
+                (IDENT_ROT, [7.0, 0.0, 0.0], 2.0),
+            ],
+        ),
+    ];
+    build(100, &["Root", "Bone1", "Skin", "Bone2"], &blocks)
+}
+
+/// Apply a layout transform as documented: `v' = R (s v) + t`, R row-major.
+fn xf_apply(x: &Value, v: [f64; 3]) -> [f64; 3] {
+    let r: Vec<f64> = x["rotation"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_f64().unwrap())
+        .collect();
+    let t: Vec<f64> = x["translation"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_f64().unwrap())
+        .collect();
+    let s = x["scale"].as_f64().unwrap();
+    let w = v.map(|c| c * s);
+    [0, 1, 2].map(|i| r[3 * i] * w[0] + r[3 * i + 1] * w[1] + r[3 * i + 2] * w[2] + t[i])
+}
+
+/// A GPU skinning pass written only from the BIND_SKIN layout
+/// (`v' = sum w_k bone_world[k] * skin_to_bone[k] * overall * v`, weights
+/// normalised) reproduces the default rest-pose positions -- the Batch A
+/// convention, with non-identity skin transforms so an order or transpose
+/// mistake shows.
+#[test]
+fn bind_skin_layout_reproduces_the_rest_pose() {
+    let m = skewed_skin_mesh();
+    let rest = vbo(&m, 0).unwrap();
+    let bind = vbo(&m, VBO_BIND_SKIN).unwrap();
+    let (rs, bs) = (&rest.layout["shapes"][0], &bind.layout["shapes"][0]);
+    assert_eq!(rs["placement"], "skin_weighted", "{rs}");
+    let (rvo, bvo) = (
+        rs["vertex_offset"].as_u64().unwrap() as usize,
+        bs["vertex_offset"].as_u64().unwrap() as usize,
+    );
+    let skin = &bs["skin"];
+    let bones = skin["bones"].as_array().unwrap();
+    for i in 0..3 {
+        let o = bvo + i * 32;
+        let v = [0, 1, 2].map(|k| f64::from(f32_at(&bind.blob, o + 4 * k)));
+        let ix = &bind.blob[o + 12..o + 16];
+        let w: Vec<f64> = (0..4)
+            .map(|k| f64::from(f32_at(&bind.blob, o + 16 + 4 * k)))
+            .collect();
+        let mut acc = [0.0f64; 3];
+        let mut sum = 0.0;
+        for k in 0..4 {
+            if w[k] <= 0.0 {
+                continue;
+            }
+            let b = &bones[usize::from(ix[k])];
+            let p = xf_apply(
+                &b["bone_world"],
+                xf_apply(&b["skin_to_bone"], xf_apply(&skin["overall_transform"], v)),
+            );
+            for c in 0..3 {
+                acc[c] += w[k] * p[c];
+            }
+            sum += w[k];
+        }
+        let gpu = acc.map(|c| (c / sum) as f32);
+        let cpu = [0, 1, 2].map(|k| f32_at(&rest.blob, rvo + 12 * i + 4 * k));
+        near3(gpu, cpu, &format!("vertex {i}"));
+    }
+    // Independent anchor for vertex 0 (all Bone1): overall Rz90 + (1,2,3):
+    // (1,0,0) -> (0,1,0) -> (1,3,3); skin-to-bone Rx90 + (0,5,0): (1,-3,3) ->
+    // (1,2,3); Bone1 world Rz90 + (0,0,50): (-2,1,53).
+    near3(
+        [0, 1, 2].map(|k| f32_at(&rest.blob, rvo + 4 * k)),
+        [-2.0, 1.0, 53.0],
+        "hand-computed vertex 0",
+    );
+}
+
+/// NO_TRANSFORM on a skinned shape keeps its bind-space vertices, so the
+/// layout must say how to place them (review finding: Batch D gave neither a
+/// `transform` nor a `skin` there).
+#[test]
+fn no_transform_skinned_shape_carries_its_skin() {
+    let m = skewed_skin_mesh();
+    let v = vbo(&m, VBO_NO_TRANSFORM).unwrap();
+    let s = &v.layout["shapes"][0];
+    assert_eq!(s["space"], "shape_local");
+    assert_eq!(s["skin"]["bones"].as_array().map(Vec::len), Some(2), "{s}");
+    assert!(s.get("transform").is_none());
+}
+
+/// Direction attributes are unit length in EVERY space, not only when a
+/// rotation was applied (review finding: shape-local / unposed paths passed
+/// the quantised bytes through, |n| up to 1.003 on real books, 1.41 here).
+#[test]
+fn directions_are_unit_in_every_space() {
+    let verts = [0, 1, 2].map(|k| RichVert {
+        pos: [k as f32, (k * k) as f32, 0.0],
+        bx: 0.0,
+        uv: [0, 0],
+        n: [255, 255, 127, 0], // (1, 1, -0.004): |n| = 1.414
+        t: [255, 255, 255, 0],
+        c: [0; 4],
+    });
+    let nif = build(
+        100,
+        &["Root", "R"],
+        &[
+            node(0, 0, [0.0; 3], IDENT_ROT, 1.0, &[1]),
+            rich_shape(1, [0.0; 3], IDENT_ROT, 1.0, &verts, &[[0, 1, 2]]),
+        ],
+    );
+    let dirs = VBO_NORMAL | VBO_TANGENT | VBO_BITANGENT;
+    for flags in [dirs, dirs | VBO_NO_TRANSFORM, dirs | VBO_BIND_SKIN] {
+        let v = vbo(&nif, flags).unwrap();
+        let s = &v.layout["shapes"][0];
+        let vo = s["vertex_offset"].as_u64().unwrap() as usize;
+        let stride = s["stride"].as_u64().unwrap() as usize;
+        for a in s["attributes"].as_array().unwrap().iter().skip(1) {
+            let o = a["offset"].as_u64().unwrap() as usize;
+            for i in 0..3 {
+                let d = [0, 1, 2].map(|k| f32_at(&v.blob, vo + i * stride + o + 4 * k));
+                let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                assert!(
+                    (l - 1.0).abs() < 1e-5,
+                    "flags {flags:#x} {} vertex {i}: |{d:?}| = {l}",
+                    a["name"]
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn hidden_shapes_are_included_and_flagged() {
     let nif = build(

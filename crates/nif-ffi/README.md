@@ -575,11 +575,39 @@ always the first attribute; `NORMAL`, `UV`, `COLOR` (u8x4 RGBA unorm), `TANGENT`
 BOUNDS' (node transforms into the mesh's root space, root node's own transform
 excluded, skinned shapes in rest pose; normals and tangents are rotated with the
 positions). `NIF_VBO_NO_TRANSFORM` keeps shape-local vertices and gives each
-unskinned shape's `transform`. `NIF_VBO_BIND_SKIN` keeps skinned shapes unposed
-(shape-local), appends `bone_indices` (u8x4) and `bone_weights` (f32x4) and gives
-the bone names, `skin_to_bone` and `bone_world` transforms and the overall skin
+unskinned shape's `transform` (and each skinned shape's `skin`, below).
+`NIF_VBO_BIND_SKIN` keeps skinned shapes unposed (shape-local), appends
+`bone_indices` (u8x4, into `skin.bones`) and `bone_weights` (f32x4) and gives the
+bone names, `skin_to_bone` and `bone_world` transforms and the overall skin
 transform. Hidden shapes are included with `hidden: true`. Triangles with an
 out-of-range index are dropped (`dropped_triangles`).
+
+Attribute facts (checked by `real_vbo_attribute_checks` over 1,000 loose meshes,
+4,492 shapes, 18 M direction vectors, 676 k textured triangles, and by unit tests):
+
+1. **Positions** with the default placement give exactly BOUNDS' per-shape `aabb`
+   (0 mismatches).
+2. **Normals, tangents, bitangents** are rotated by the rotation part only (scale
+   ignored) and re-normalised in every space, also shape-local / unposed ones (the
+   stored bytes are quantised: up to 1.4% off unit before).
+3. **Tangent naming is nif.xml's, i.e. Bethesda's, and it is swapped** relative
+   to the usual GPU meaning: the `tangent` attribute follows **+dP/dv** (634 k of
+   676 k triangles within |cos| > 0.9, 340 negative) and the `bitangent` attribute
+   follows **+dP/du** (575 k, 493 negative). A shader wanting `T = dP/du` uses
+   `bitangent`.
+4. **UV** is passed through unflipped: the NIF's own convention, `v = 0` at the
+   top of the image (Direct3D style). An OpenGL consumer flips `v` itself.
+5. **Colour** is RGBA8 in that byte order (BSTriShape bytes as stored; NiTriShape
+   floats `* 255`, rounded, clamped).
+6. **Indices**: the source triangles are u16 in every Skyrim shape type, so a u16
+   index buffer can never overflow; there is nothing to refuse.
+7. **Transforms** in the layout (`transform`, `skin_to_bone`, `bone_world`,
+   `overall_transform`) apply as `v' = R (s v) + t` with `rotation` row-major
+   (`x' = r0 x + r1 y + r2 z`). GPU skinning: `v' = sum_k w_k bone_world[i_k] *
+   skin_to_bone[i_k] * overall_transform * v`, weights normalised -- the BOUNDS
+   rest-pose convention; `bind_skin_layout_reproduces_the_rest_pose` checks a
+   skinning pass written only from the layout against the rest-pose positions with
+   non-identity skin transforms.
 
 ### `vbo_layout`
 
@@ -607,7 +635,7 @@ out-of-range index are dropped (`dropped_triangles`).
 
 `textures` is the matching entry of the `textures` section (same keys), `null`
 without one. `transform` appears with `NO_TRANSFORM` on unskinned shapes, `skin`
-with `BIND_SKIN` on skinned ones.
+on skinned shapes left in bind space (`BIND_SKIN` or `NO_TRANSFORM`).
 
 ## Tests
 

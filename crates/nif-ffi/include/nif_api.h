@@ -135,10 +135,16 @@ typedef struct NifPlacement {
  * closed shell; open surfaces have volume 0), both in one common lattice.
  * pa / pb may be NULL (identity).  options_json may be NULL or "" or a JSON
  * object: {"geometry": "visual"|"collision"|"both", "voxel": <game units>,
- * "matrix": {"a": [9 floats], "b": [9 floats]}} -- "matrix" is a row-major 3x3
- * applied as M * v that REPLACES the rotation of that placement.  Unknown keys
- * -> NIF_ERR_INVALID_OPTIONS.  A voxel size needing more than 64 M cells for
- * one mesh -> NIF_ERR_TOO_LARGE (with no "voxel", the size is coarsened to fit).
+ * "matrix": {"a": [9 floats], "b": [9 floats]},
+ * "solidify": "union"|"per_shape"|"hybrid", "include": [category, ...],
+ * "max_tri_pairs": <n>} -- "matrix" is a row-major 3x3 applied as M * v that
+ * REPLACES the rotation of that placement; "include" adds back visual shapes
+ * left out by default ("alpha_blend", "effect_shader", "decal", "hidden",
+ * "editor_marker"); "max_tri_pairs" (default 20 M) caps the exact
+ * surfaces_touch test, which is then null with "surfaces_touch_capped": true.
+ * Unknown keys -> NIF_ERR_INVALID_OPTIONS.  A voxel size needing more than
+ * 64 M cells for one mesh -> NIF_ERR_TOO_LARGE (with no "voxel", the size is
+ * coarsened to fit).
  * On success *out_json is the report (README.md); free it with nif_free().
  * out_json must not be NULL; err may be NULL.
  */
@@ -148,10 +154,10 @@ int nif_intersect(const uint8_t* a, size_t a_len, const NifPlacement* pa,
 
 /* ---- nif_vbo ------------------------------------------------------------- */
 #define NIF_VBO_NORMAL       0x001u /* normal    f32x3 (default 0 0 1)            */
-#define NIF_VBO_UV           0x002u /* uv        f32x2                            */
+#define NIF_VBO_UV           0x002u /* uv        f32x2, as stored (v = 0 at top)  */
 #define NIF_VBO_COLOR        0x004u /* colour    u8x4 RGBA unorm (default white)  */
-#define NIF_VBO_TANGENT      0x008u /* tangent   f32x3                            */
-#define NIF_VBO_BITANGENT    0x010u /* bitangent f32x3                            */
+#define NIF_VBO_TANGENT      0x008u /* tangent   f32x3 (nif.xml name: follows +dP/dv) */
+#define NIF_VBO_BITANGENT    0x010u /* bitangent f32x3 (nif.xml name: follows +dP/du) */
 #define NIF_VBO_INDEX_U16    0x100u /* u16 indices instead of u32                 */
 #define NIF_VBO_NO_TRANSFORM 0x200u /* shape-local verts; layout gives transforms */
 #define NIF_VBO_BIND_SKIN    0x400u /* skinned shapes: unposed verts + bone u8x4 indices + f32x4 weights, layout lists bones */
