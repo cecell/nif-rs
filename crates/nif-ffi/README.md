@@ -27,10 +27,12 @@ add_custom_command(
 ```
 
 (A separate `--target-dir` keeps it from invalidating the workspace's own
-release artifacts.) Measured 2026-11-20: 14,388,910 bytes with the workspace
-profile, see the commit for the `CARGO_PROFILE_RELEASE_DEBUG=0` figure. The
-linker drops unreferenced code either way; what ends up in the exe is a small
-fraction of the `.lib`. Native libraries to link: see `nif_api.h`.
+release artifacts.) Measured 2026-11-20: 14,480,754 bytes with the workspace
+profile. The `CARGO_PROFILE_RELEASE_DEBUG=0` size is NOT measured yet (the
+agent sandbox that built this could neither pass `--config` nor keep an
+environment variable between commands). The linker drops unreferenced code
+either way; what ends up in the exe is a small fraction of the `.lib`.
+Native libraries to link: see `nif_api.h`.
 
 ## Behaviour
 
@@ -112,12 +114,13 @@ Decisions (deliberate, verified where stated):
      (e.g. under an undecoded switch node); only its own transform.
    - `skin_weighted`: skinned, the engine's bind pose per vertex:
      `sum_k w_k * boneWorld[i_k] * skinToBone[i_k] * overall * v`, weights
-     normalised, bone worlds root-excluded like everything else. On the loose
-     meshes this equals the bone-consistent bind pose in 6,629 of 6,629 cases
-     where all bones agree. (The shape's own node chain is not used: the engine
-     ignores it for a skinned shape.)
-   - `skin_bones_agree`: skinned, no per-vertex weights decoded (LE keeps them
-     in `NiSkinData`); every bone gives the same bind map, so it is exact.
+     normalised, bone worlds root-excluded like everything else. Weights come
+     from the vertices (SE) or from `NiSkinData`'s per-bone lists (LE). On the
+     loose meshes this equals the bone-consistent bind pose in 6,629 of 6,629
+     cases where all bones agree. (The shape's own node chain is not used: the
+     engine ignores it for a skinned shape.)
+   - `skin_bones_agree`: skinned, no vertex weights stored anywhere; every bone
+     gives the same bind map, so it is exact.
    - `skin_first_bone_bones_disagree`: as above but the bones disagree (the
      NIF's bone nodes are not in bind pose); the first bone's map is used. Treat
      the box as approximate.

@@ -170,7 +170,7 @@ pub fn inspect(buf: &[u8], what: u32) -> Result<Value, InspectError> {
         NifError::UnsupportedVersion { .. } => err(code::UNSUPPORTED_FORMAT, e.to_string()),
         other => err(code::PARSE, other.to_string()),
     })?;
-    let needs_extras = what & (WHAT_STRINGS | WHAT_SKIN | WHAT_TEXTURES) != 0;
+    let needs_extras = what & (WHAT_BOUNDS | WHAT_STRINGS | WHAT_SKIN | WHAT_TEXTURES) != 0;
     let extras = if needs_extras {
         NifFile::scan_extras(buf).map_err(|e| err(code::PARSE, e.to_string()))?
     } else {
@@ -182,7 +182,7 @@ pub fn inspect(buf: &[u8], what: u32) -> Result<Value, InspectError> {
         out.insert("header".into(), header_section(&nif));
     }
     if what & WHAT_BOUNDS != 0 {
-        out.insert("bounds".into(), bounds_section(&nif));
+        out.insert("bounds".into(), bounds_section(&nif, &extras));
     }
     if what & WHAT_TEXTURES != 0 {
         out.insert("textures".into(), textures_section(&nif, &extras));
@@ -389,6 +389,7 @@ fn skinned_points(
     si: &NifSkinInstanceBlock,
     worlds: &[Option<Xf>],
     physics_rig: bool,
+    extras: &NifExtras,
 ) -> (Vec<[f32; 3]>, &'static str) {
     if physics_rig {
         return (s.verts.clone(), "skin_unposed_physics_rig");
@@ -448,8 +449,39 @@ fn skinned_points(
             .collect();
         return (pts, "skin_weighted");
     }
-    // No per-vertex weights decoded (LE NiSkinData keeps them per bone): exact
-    // when every bone agrees on the bind map, which is the common case.
+    // LE: the weights live per bone in NiSkinData (`Has Vertex Weights`).
+    if let Some(sw) = extras
+        .skin_weights
+        .iter()
+        .find(|w| i32::try_from(w.block).ok() == Some(si.skin_data_ref))
+    {
+        let n = s.verts.len();
+        let mut acc = vec![[0f32; 3]; n];
+        let mut sum = vec![0f32; n];
+        for (m, list) in mats.iter().zip(&sw.per_bone) {
+            for &(vi, w) in list {
+                let vi = vi as usize;
+                if w > 0.0 && vi < n {
+                    let p = m.apply(s.verts[vi]);
+                    for (a, c) in acc[vi].iter_mut().zip(p) {
+                        *a += w * c;
+                    }
+                    sum[vi] += w;
+                }
+            }
+        }
+        let pts = (0..n)
+            .map(|i| {
+                if sum[i] > 0.0 {
+                    acc[i].map(|c| c / sum[i])
+                } else {
+                    first.apply(s.verts[i])
+                }
+            })
+            .collect();
+        return (pts, "skin_weighted");
+    }
+    // No vertex weights at all: exact when every bone agrees on the bind map.
     let pts: Vec<[f32; 3]> = s.verts.iter().map(|&v| first.apply(v)).collect();
     let agree = s
         .verts
@@ -519,7 +551,7 @@ fn aabb_of(pts: impl IntoIterator<Item = [f32; 3]>) -> Option<Aabb> {
     Some(bb)
 }
 
-fn bounds_section(nif: &NifFile) -> Value {
+fn bounds_section(nif: &NifFile, extras: &NifExtras) -> Value {
     let root = if matches!(nif.block(0), Some(NifBlock::Node(_))) {
         Some(0)
     } else {
@@ -575,8 +607,9 @@ fn bounds_section(nif: &NifFile) -> Value {
         let si = skin_instance(nif, s);
         let (bb, bb_root, placement) = match si {
             Some(si) => {
-                let (pts, placement) = skinned_points(nif, s, si, &walk.world, physics_rig);
-                let (pts_root, _) = skinned_points(nif, s, si, &walk.world_root, physics_rig);
+                let (pts, placement) = skinned_points(nif, s, si, &walk.world, physics_rig, extras);
+                let (pts_root, _) =
+                    skinned_points(nif, s, si, &walk.world_root, physics_rig, extras);
                 (aabb_of(pts), aabb_of(pts_root), placement)
             }
             None => {

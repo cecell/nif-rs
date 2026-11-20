@@ -1476,6 +1476,37 @@ fn parse_skin_data(raw: &[u8]) -> Result<NifSkinDataBlock> {
     })
 }
 
+/// For each bone, its `(vertex index, weight)` list.
+pub(crate) type PerBoneWeights = Vec<Vec<(u16, f32)>>;
+
+/// Per-bone vertex weights of a `NiSkinData` (nif.xml `BoneData.Vertex
+/// Weights`, present when `Has Vertex Weights`): for bone j, its
+/// `(vertex index, weight)` list. `Ok(None)` when the block has none (SE
+/// keeps weights per vertex in the shape / partition instead).
+pub(crate) fn parse_skin_data_weights(raw: &[u8]) -> Result<Option<PerBoneWeights>> {
+    let mut r = Br::new(raw);
+    r.advance(52)?; // overall transform
+    let num_bones = r.read_u32_le()? as usize;
+    if r.read_u8()? == 0 {
+        return Ok(None);
+    }
+    r.need(num_bones.saturating_mul(70))?;
+    let mut out = Vec::with_capacity(num_bones);
+    for _ in 0..num_bones {
+        r.advance(52 + 16)?; // transform + bounding sphere
+        let n = r.read_u16_le()? as usize;
+        r.need(n * 6)?;
+        let mut w = Vec::with_capacity(n);
+        for _ in 0..n {
+            let vi = r.read_u16_le()?;
+            let wt = r.read_f32_le()?;
+            w.push((vi, wt));
+        }
+        out.push(w);
+    }
+    Ok(Some(out))
+}
+
 fn parse_skin_partition(raw: &[u8]) -> Result<NifSkinPartitionBlock> {
     let mut r = Br::new(raw);
     let num_partitions = r.read_u32_le()? as usize;

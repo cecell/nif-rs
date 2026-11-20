@@ -91,7 +91,18 @@ fn bounds_skinned_weighted_bind_pose() {
     assert_eq!(b["shapes"][0]["placement"], "skin_weighted");
 }
 
-/// No per-vertex weights (LE layout): every bone agrees on the bind map, so it
+/// LE layout: weights per bone in NiSkinData, none on the shape. Same scene
+/// and same answer as the per-vertex case.
+#[test]
+fn bounds_skinned_weighted_from_skin_data() {
+    let v = inspect(&le_weighted_skin_mesh(), WHAT_BOUNDS).unwrap();
+    let b = &v["bounds"];
+    assert_eq!(b["shapes"][0]["placement"], "skin_weighted");
+    assert_eq!(f32s(&b["aabb"]["min"]), [-1.0, 1.0, 0.0]);
+    assert_eq!(f32s(&b["aabb"]["max"]), [0.0, 1.0, 50.0]);
+}
+
+/// No vertex weights anywhere: every bone agrees on the bind map, so it
 /// is exact. Here skinToBone = inverse(boneWorld), so the bind map is identity.
 #[test]
 fn bounds_skinned_bones_agree_without_weights() {

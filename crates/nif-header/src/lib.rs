@@ -52,8 +52,8 @@ pub use error::{NifError, Result};
 pub use parser::decode_nif_string;
 
 use parser::{
-    compute_normals, parse_block, parse_dismember_parts, parse_header, peek_lighting_shader_ident,
-    peek_name_index, read_block_bodies_from_cursor,
+    compute_normals, parse_block, parse_dismember_parts, parse_header, parse_skin_data_weights,
+    peek_lighting_shader_ident, peek_name_index, read_block_bodies_from_cursor,
 };
 
 /// Texture slot 6 holds a `...FaceGenData\FaceTint\...` path (the old derived
@@ -207,6 +207,18 @@ pub struct NifExtras {
     pub shaders: Vec<ShaderIdent>,
     /// Name references of node / shape blocks.
     pub names: Vec<NameRef>,
+    /// Per-bone vertex weights of every `NiSkinData` that stores them (LE).
+    pub skin_weights: Vec<SkinDataWeights>,
+}
+
+/// Per-bone vertex weights of one `NiSkinData` block (see
+/// [`NifExtras::skin_weights`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkinDataWeights {
+    /// Block index of the `NiSkinData`.
+    pub block: usize,
+    /// For bone j (same order as the skin instance's bones): `(vertex, weight)`.
+    pub per_bone: Vec<Vec<(u16, f32)>>,
 }
 
 /// A fully-parsed NIF file: header metadata plus the decoded block list.
@@ -283,6 +295,12 @@ impl NifFile {
                     .unwrap_or_default()
             };
             match type_name.as_str() {
+                "NiSkinData" => {
+                    if let Ok(Some(per_bone)) = parse_skin_data_weights(body) {
+                        out.skin_weights
+                            .push(SkinDataWeights { block: i, per_bone });
+                    }
+                }
                 "BSDismemberSkinInstance" => {
                     if let Ok(parts) = parse_dismember_parts(body) {
                         out.dismember.push(DismemberInfo {

@@ -68,6 +68,10 @@ fn corpus() -> Vec<(String, Vec<u8>)> {
             "synthetic-skinned".to_string(),
             common::weighted_skin_mesh(),
         ),
+        (
+            "synthetic-le-skinned".to_string(),
+            common::le_weighted_skin_mesh(),
+        ),
     ];
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../render-view/fixtures/facegen-repro/mod2_00013269.nif");

@@ -150,6 +150,17 @@ pub type SkinXf = ([f32; 9], [f32; 3], f32);
 /// NiSkinData: overall transform, then per bone its skin-to-bone transform
 /// (no per-bone vertex weights).
 pub fn skin_data(overall: SkinXf, bones: &[SkinXf]) -> Blk {
+    let none: Vec<(SkinXf, Vec<(u16, f32)>)> = bones.iter().map(|&x| (x, Vec::new())).collect();
+    skin_data_ex(overall, &none, false)
+}
+
+/// NiSkinData with per-bone `(vertex, weight)` lists (LE layout) when
+/// `has_weights`.
+pub fn skin_data_ex(
+    overall: SkinXf,
+    bones: &[(SkinXf, Vec<(u16, f32)>)],
+    has_weights: bool,
+) -> Blk {
     let mut b = Vec::new();
     let put = |b: &mut Vec<u8>, (r, t, s): SkinXf| {
         for c in r {
@@ -162,11 +173,17 @@ pub fn skin_data(overall: SkinXf, bones: &[SkinXf]) -> Blk {
     };
     put(&mut b, overall);
     u(&mut b, bones.len() as u32);
-    b.push(0); // has vertex weights
-    for &x in bones {
-        put(&mut b, x);
+    b.push(u8::from(has_weights));
+    for (x, w) in bones {
+        put(&mut b, *x);
         b.extend_from_slice(&[0u8; 16]); // bounding sphere
-        b.extend_from_slice(&0u16.to_le_bytes()); // num vertices
+        b.extend_from_slice(&(w.len() as u16).to_le_bytes()); // num vertices
+        if has_weights {
+            for &(vi, wt) in w {
+                b.extend_from_slice(&vi.to_le_bytes());
+                f(&mut b, wt);
+            }
+        }
     }
     Blk {
         ty: "NiSkinData",
@@ -194,6 +211,34 @@ pub fn weighted_skin_mesh() -> Vec<u8> {
         node(3, 0, [0.0, 0.0, -50.0], IDENT_ROT, 1.0, &[]),
         skin_instance(5, 0, &[1, 3]),
         skin_data(id, &[id, id]),
+    ];
+    build(100, &["Root", "Bone1", "Skin", "Bone2"], &blocks)
+}
+
+/// The same scene as [`weighted_skin_mesh`] with the weights stored LE-style,
+/// per bone in NiSkinData, and a shape without per-vertex weights.
+pub fn le_weighted_skin_mesh() -> Vec<u8> {
+    let id: SkinXf = (IDENT_ROT, [0.0; 3], 1.0);
+    let blocks = vec![
+        node(0, 0, [100.0, 0.0, 0.0], IDENT_ROT, 1.0, &[1, 2, 3]),
+        node(1, 0, [0.0, 0.0, 50.0], ROT_Z90, 1.0, &[]),
+        shape(
+            2,
+            0,
+            [0.0; 3],
+            IDENT_ROT,
+            1.0,
+            &[[1.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+            4,
+            -1,
+        ),
+        node(3, 0, [0.0, 0.0, -50.0], IDENT_ROT, 1.0, &[]),
+        skin_instance(5, 0, &[1, 3]),
+        skin_data_ex(
+            id,
+            &[(id, vec![(0, 1.0), (1, 0.5)]), (id, vec![(1, 0.5)])],
+            true,
+        ),
     ];
     build(100, &["Root", "Bone1", "Skin", "Bone2"], &blocks)
 }
