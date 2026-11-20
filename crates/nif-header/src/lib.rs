@@ -45,11 +45,126 @@ pub use blocks::{
     SHADER_TYPE_TRAILING_TINT, SkinTransform, Vec3, is_hidden_flag,
 };
 pub use compat::{
-    LE_ONLY_BLOCK_TYPES, NifCompat, NifEngine, SSE_ONLY_BLOCK_TYPES, check_compat, format_version,
+    BS_VERSION_SKYRIM_LE, BS_VERSION_SKYRIM_SE, LE_ONLY_BLOCK_TYPES, NifCompat, NifEngine,
+    SSE_ONLY_BLOCK_TYPES, check_compat, format_version,
 };
 pub use error::{NifError, Result};
 
-use parser::{compute_normals, parse_block, parse_header, read_block_bodies_from_cursor};
+use parser::{
+    compute_normals, parse_block, parse_dismember_parts, parse_header, peek_lighting_shader_ident,
+    peek_name_index, read_block_bodies_from_cursor,
+};
+
+/// The version triple of a NIF, read without decoding anything else (see
+/// [`peek_versions`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NifVersions {
+    /// Raw 32-bit NIF version (`0x14020007` = 20.2.0.7).
+    pub version: u32,
+    /// `user_version`; `None` when `version` is not 20.2.0.7 (older layouts
+    /// are not read).
+    pub user_version: Option<u32>,
+    /// `user_version_2` / BS version; `None` when `version` is not 20.2.0.7.
+    pub user_version_2: Option<u32>,
+}
+
+/// Read only the export string and version fields of `data`. Used to reject an
+/// unsupported format cleanly before any block is decoded. Errors only when the
+/// bytes are not a NIF header at all or are cut short.
+pub fn peek_versions(data: &[u8]) -> Result<NifVersions> {
+    let bad = |reason: &str| NifError::InvalidFormat {
+        reason: reason.to_string(),
+    };
+    let window = &data[..data.len().min(257)];
+    let nl = window
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or_else(|| bad("no export-string line terminator within 256 bytes"))?;
+    let line = &data[..nl];
+    if !line.starts_with(b"Gamebryo") && !line.starts_with(b"NetImmerse") {
+        return Err(bad("expected Gamebryo/NetImmerse export string"));
+    }
+    let rd = |pos: usize| -> Option<u32> {
+        data.get(pos..pos + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let mut p = nl + 1;
+    let version = rd(p).ok_or_else(|| bad("truncated before the version field"))?;
+    p += 4;
+    if version != 0x1402_0007 {
+        return Ok(NifVersions {
+            version,
+            user_version: None,
+            user_version_2: None,
+        });
+    }
+    p += 1; // endianness byte
+    let user_version = rd(p).ok_or_else(|| bad("truncated before user_version"))?;
+    p += 4 + 4; // user_version, num_blocks
+    let user_version_2 = rd(p).ok_or_else(|| bad("truncated before user_version_2"))?;
+    Ok(NifVersions {
+        version,
+        user_version: Some(user_version),
+        user_version_2: Some(user_version_2),
+    })
+}
+
+/// One `BSDismemberSkinInstance` partition entry (nif.xml `BodyPartList`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyPartEntry {
+    /// `BSPartFlag` bits (`Part Flag`).
+    pub part_flag: u16,
+    /// `BSDismemberBodyPartType` (`Body Part`) -- the biped body-part slot.
+    pub body_part: u16,
+}
+
+/// Body-part partitions of one `BSDismemberSkinInstance` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DismemberInfo {
+    /// Block index of the skin instance.
+    pub block: usize,
+    /// Its partitions in file order.
+    pub parts: Vec<BodyPartEntry>,
+}
+
+/// Identity of a shader-property block that the main decode does not keep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShaderIdent {
+    /// Block index.
+    pub block: usize,
+    /// Block type string.
+    pub block_type: String,
+    /// On-disk Skyrim `BSLightingShaderType` (first u32 of a
+    /// `BSLightingShaderProperty`); `None` for other shader types.
+    pub skyrim_shader_type: Option<u32>,
+    /// String-table index of the shader's real `Name` (`-1` = none).
+    pub name_index: i32,
+    /// Resolved name (may be empty); a `.bgsm`/`.bgem` path in Fallout-style files.
+    pub name: String,
+}
+
+/// A block's `NiObjectNET` name as a string-table reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameRef {
+    /// Block index.
+    pub block: usize,
+    /// Block type string.
+    pub block_type: String,
+    /// String-table index (`-1` = none).
+    pub string_index: i32,
+}
+
+/// Extra facts read straight from block bodies by [`NifFile::scan_extras`]
+/// (kept out of [`NifBlock`] so that struct stays source-compatible).
+#[derive(Debug, Clone, Default)]
+pub struct NifExtras {
+    /// Every `BSDismemberSkinInstance` with its partitions.
+    pub dismember: Vec<DismemberInfo>,
+    /// Every shader-property block's true identity.
+    pub shaders: Vec<ShaderIdent>,
+    /// Name references of node / shape blocks.
+    pub names: Vec<NameRef>,
+}
 
 /// A fully-parsed NIF file: header metadata plus the decoded block list.
 ///
@@ -65,8 +180,8 @@ pub struct NifFile {
     pub version: u32,
     /// `user_version` header field (typically `12` for Skyrim).
     pub user_version: u32,
-    /// `user_version_2` (also called `bs_version`) — `100` for LE,
-    /// `130` for SSE.
+    /// `user_version_2` (also called `bs_version`) — `83` for Skyrim LE,
+    /// `100` for Skyrim SE (`130` is Fallout 4).
     pub user_version_2: u32,
     /// Decoded block list in on-disk order.
     pub blocks: Vec<NifBlock>,
@@ -97,6 +212,84 @@ impl NifFile {
         let mut nif = Self::parse(&mut cursor)?;
         nif.filepath = PathBuf::from(name);
         Ok(nif)
+    }
+
+    /// Re-read `data` for facts the decoded blocks do not keep: dismember
+    /// body-part partitions, the true shader type / name of each shader
+    /// property, and node/shape name references. Bounds-checked like
+    /// [`NifFile::from_bytes`]; a block whose body is too short for its
+    /// decode is skipped rather than failing the whole scan.
+    pub fn scan_extras(data: &[u8]) -> Result<NifExtras> {
+        let mut cursor = Cursor::new(data);
+        let header = parse_header(&mut cursor)?;
+        let bodies = read_block_bodies_from_cursor(&mut cursor, &header)?;
+        let mut out = NifExtras::default();
+        for (i, body) in bodies.iter().enumerate() {
+            let Some(type_name) = header
+                .block_type_indices
+                .get(i)
+                .and_then(|&t| header.block_types.get(t as usize))
+            else {
+                continue;
+            };
+            let resolve = |idx: i32| -> String {
+                usize::try_from(idx)
+                    .ok()
+                    .and_then(|u| header.strings.get(u))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            match type_name.as_str() {
+                "BSDismemberSkinInstance" => {
+                    if let Ok(parts) = parse_dismember_parts(body) {
+                        out.dismember.push(DismemberInfo {
+                            block: i,
+                            parts: parts
+                                .into_iter()
+                                .map(|(part_flag, body_part)| BodyPartEntry {
+                                    part_flag,
+                                    body_part,
+                                })
+                                .collect(),
+                        });
+                    }
+                }
+                "BSLightingShaderProperty" => {
+                    if let Some((t, n)) = peek_lighting_shader_ident(body) {
+                        out.shaders.push(ShaderIdent {
+                            block: i,
+                            block_type: type_name.clone(),
+                            skyrim_shader_type: Some(t),
+                            name_index: n,
+                            name: resolve(n),
+                        });
+                    }
+                }
+                "BSEffectShaderProperty" => {
+                    if let Some(n) = peek_name_index(body) {
+                        out.shaders.push(ShaderIdent {
+                            block: i,
+                            block_type: type_name.clone(),
+                            skyrim_shader_type: None,
+                            name_index: n,
+                            name: resolve(n),
+                        });
+                    }
+                }
+                _ => {
+                    if parser::has_net_name(type_name)
+                        && let Some(n) = peek_name_index(body)
+                    {
+                        out.names.push(NameRef {
+                            block: i,
+                            block_type: type_name.clone(),
+                            string_index: n,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Borrow the block at `idx`, if any.

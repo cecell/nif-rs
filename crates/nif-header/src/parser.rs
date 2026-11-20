@@ -62,6 +62,35 @@ fn read_short_string<R: Read>(r: &mut R) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Bytes left between the current position and the end of the stream.
+fn stream_remaining<R: Seek>(r: &mut R) -> Result<u64> {
+    let pos = r.stream_position()?;
+    let end = r.seek(SeekFrom::End(0))?;
+    r.seek(SeekFrom::Start(pos))?;
+    Ok(end.saturating_sub(pos))
+}
+
+/// Reject a file-declared element count whose minimum encoded size cannot fit
+/// in what is left of the stream. Runs BEFORE any allocation sized by `count`.
+fn check_count<R: Seek>(r: &mut R, what: &str, count: u64, min_elem_size: u64) -> Result<()> {
+    let remaining = stream_remaining(r)?;
+    if count.saturating_mul(min_elem_size) > remaining {
+        return Err(NifError::InvalidFormat {
+            reason: format!(
+                "{what} count {count} (x{min_elem_size} bytes) exceeds the {remaining} bytes left"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Read `len` bytes after checking they exist (no allocation sized by an
+/// unchecked file value).
+fn read_checked_bytes<R: Read + Seek>(r: &mut R, what: &str, len: usize) -> Result<Vec<u8>> {
+    check_count(r, what, len as u64, 1)?;
+    Ok(r.read_bytes(len)?)
+}
+
 /// Parse everything from the start of the stream up to the first block body.
 pub(crate) fn parse_header<R: Read + Seek>(r: &mut R) -> Result<Header> {
     let export = read_export_header(r)?;
@@ -77,10 +106,10 @@ pub(crate) fn parse_header<R: Read + Seek>(r: &mut R) -> Result<Header> {
     let num_blocks = r.read_u32_le()? as usize;
     let user_version_2 = r.read_u32_le()?;
 
-    // Skyrim LE=100, SSE=130. Accept any NIF whose header self-reports a
-    // 20.x version — if the format were unreadable, block parsing would
-    // fall through to Other and callers would still get something sane.
-    // A stricter check is only applied for obvious garbage.
+    // Skyrim LE = bsver 83, SE = bsver 100 (130 = Fallout 4). This parser
+    // accepts any non-zero version and leaves the LE/SE/other verdict to
+    // `compat::check_compat`; consumers that need a supported-format gate
+    // (nif-ffi) apply it themselves.
     if version == 0 {
         return Err(NifError::UnsupportedVersion {
             version,
@@ -104,11 +133,12 @@ pub(crate) fn parse_header<R: Read + Seek>(r: &mut R) -> Result<Header> {
     let mut block_types = Vec::with_capacity(num_block_types);
     for _ in 0..num_block_types {
         let tl = r.read_u32_le()? as usize;
-        let bytes = r.read_bytes(tl)?;
+        let bytes = read_checked_bytes(r, "block type name length", tl)?;
         block_types.push(String::from_utf8_lossy(&bytes).into_owned());
     }
 
-    // Per-block type indices
+    // Per-block type indices (u16) + sizes (u32): 6 bytes per block.
+    check_count(r, "block", num_blocks as u64, 6)?;
     let mut block_type_indices = Vec::with_capacity(num_blocks);
     for _ in 0..num_blocks {
         block_type_indices.push(r.read_u16_le()?);
@@ -123,16 +153,18 @@ pub(crate) fn parse_header<R: Read + Seek>(r: &mut R) -> Result<Header> {
     // String table
     let num_strings = r.read_u32_le()? as usize;
     let _max_str_len = r.read_u32_le()?;
+    check_count(r, "string", num_strings as u64, 4)?;
     let mut strings = Vec::with_capacity(num_strings);
     for _ in 0..num_strings {
         let sl = r.read_u32_le()? as usize;
-        let bytes = r.read_bytes(sl)?;
+        let bytes = read_checked_bytes(r, "string length", sl)?;
         strings.push(String::from_utf8_lossy(&bytes).into_owned());
     }
 
     // Groups
     let num_groups = r.read_u32_le()?;
     if num_groups > 0 {
+        check_count(r, "group", num_groups as u64, 4)?;
         r.skip_bytes(num_groups as u64 * 4)?;
     }
 
@@ -367,9 +399,9 @@ pub(crate) fn parse_block(
         return parse_skin_data(raw).map(NifBlock::SkinData);
     }
     if type_name == "NiSkinPartition" {
-        // Oldrim (bs_version < 100) uses a different partition layout the
+        // Skyrim LE (bs_version 83) uses a different partition layout the
         // Python reference refused to decode — mirror that by storing the
-        // raw bytes.
+        // raw bytes. SE (100) and later take the packed global-vertex layout.
         if bs_version >= 100 {
             return parse_skin_partition(raw).map(NifBlock::SkinPartition);
         }
@@ -378,6 +410,17 @@ pub(crate) fn parse_block(
         block_type: type_name.to_string(),
         raw: raw.to_vec(),
     })
+}
+
+/// Node / shape block types whose body starts with `NiObjectNET` (name index
+/// at offset 0). Excludes the bare `NiTriShapeData` / `NiTriStripsData` holders.
+pub(crate) fn has_net_name(t: &str) -> bool {
+    is_node_type(t)
+        || is_shape_type(t)
+        || matches!(
+            t,
+            "NiTriShape" | "NiTriStrips" | "NiParticleSystem" | "BSStripParticleSystem"
+        )
 }
 
 fn is_node_type(t: &str) -> bool {
@@ -418,6 +461,7 @@ fn parse_node(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifNode
     let name = parse_niobject_net(&mut r, strings)?;
     let (flags, translation, rotation, scale) = parse_niavobject(&mut r)?;
     let num_children = r.read_u32_le()? as usize;
+    r.need(num_children.saturating_mul(4))?;
     let mut children = Vec::with_capacity(num_children);
     for _ in 0..num_children {
         children.push(r.read_i32_le()?);
@@ -529,7 +573,9 @@ fn parse_shape(
     // render defect: the eyeball's iris/pupil UV read as noise).
     let has_eye_data = vf & 0x100 != 0;
 
-    // SSE (bs_version >= 130) uses u32 for num_tris; LE uses u16.
+    // bs_version >= 130 is Fallout 4 (u32 num_tris); both Skyrim LE (83) and SE
+    // (100) use u16, so for Skyrim this branch is never taken (nif.xml
+    // BSTriShape "Num Triangles": uint #BS_GTE_130#, ushort #BS_LT_130#).
     let num_tris = if bs_version >= 130 {
         r.read_u32_le()? as usize
     } else {
@@ -1282,6 +1328,7 @@ fn scan_source_texture(raw: &[u8]) -> Option<String> {
 fn parse_texture_set(raw: &[u8]) -> Result<NifTextureSetBlock> {
     let mut r = Br::new(raw);
     let num_textures = r.read_u32_le()? as usize;
+    r.need(num_textures.saturating_mul(4))?; // each slot has >= a 4-byte length
     let mut textures = Vec::with_capacity(num_textures);
     for _ in 0..num_textures {
         let slen = r.read_u32_le()? as usize;
@@ -1302,6 +1349,7 @@ fn parse_skin_instance(type_name: &str, raw: &[u8]) -> Result<NifSkinInstanceBlo
     let skin_partition_ref = r.read_i32_le()?;
     let skeleton_root_ref = r.read_i32_le()?;
     let num_bones = r.read_u32_le()? as usize;
+    r.need(num_bones.saturating_mul(4))?;
     let mut bone_refs = Vec::with_capacity(num_bones);
     for _ in 0..num_bones {
         bone_refs.push(r.read_i32_le()?);
@@ -1315,6 +1363,45 @@ fn parse_skin_instance(type_name: &str, raw: &[u8]) -> Result<NifSkinInstanceBlo
         skeleton_root_ref,
         bone_refs,
     })
+}
+
+/// Decode the `BSDismemberSkinInstance` tail: after the `NiSkinInstance` fields
+/// (data, partition, skeleton root refs, `Num Bones` + bone refs) comes
+/// `Num Partitions` (u32) and then per partition `Part Flag` (u16) +
+/// `Body Part` (u16) (nif.xml `BodyPartList`). Returns `(part_flag, body_part)`.
+pub(crate) fn parse_dismember_parts(raw: &[u8]) -> Result<Vec<(u16, u16)>> {
+    let mut r = Br::new(raw);
+    r.advance(12)?; // data, skin partition, skeleton root
+    let num_bones = r.read_u32_le()? as usize;
+    r.advance(num_bones.saturating_mul(4))?;
+    let n = r.read_u32_le()? as usize;
+    r.need(n.saturating_mul(4))?;
+    let mut parts = Vec::with_capacity(n);
+    for _ in 0..n {
+        let flag = r.read_u16_le()?;
+        let part = r.read_u16_le()?;
+        parts.push((flag, part));
+    }
+    Ok(parts)
+}
+
+/// Name string-table index of a block whose body starts with `NiObjectNET`
+/// (node, shape, effect shader, ...): the i32 at offset 0.
+pub(crate) fn peek_name_index(raw: &[u8]) -> Option<i32> {
+    raw.get(0..4)
+        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// `BSLightingShaderProperty` begins with the Skyrim `Shader Type` (u32,
+/// nif.xml `NiObjectNET`, `BS_GTE_SKY && NI_BS_LTE_FO4`) and only then the
+/// `Name` string index. Returns `(shader_type, name_index)`.
+pub(crate) fn peek_lighting_shader_ident(raw: &[u8]) -> Option<(u32, i32)> {
+    if raw.len() < 8 {
+        return None;
+    }
+    let t = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let n = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    Some((t, n))
 }
 
 fn read_skin_transform(r: &mut Br<'_>) -> Result<SkinTransform> {
@@ -1337,6 +1424,8 @@ fn parse_skin_data(raw: &[u8]) -> Result<NifSkinDataBlock> {
     let overall = read_skin_transform(&mut r)?;
     let num_bones = r.read_u32_le()? as usize;
     let has_vertex_weights = r.read_u8()?;
+    // Each bone: transform (52) + bounding sphere (16) + u16 vertex count (2).
+    r.need(num_bones.saturating_mul(70))?;
 
     let mut bone_transforms = Vec::with_capacity(num_bones);
     for _ in 0..num_bones {
@@ -1390,6 +1479,18 @@ fn parse_skin_partition(raw: &[u8]) -> Result<NifSkinPartitionBlock> {
 
     if gdata_size > 0 && gvert_size > 0 {
         let num_gverts = gdata_size / gvert_size;
+        // Check the declared block fits BEFORE any allocation sized by it, and
+        // refuse an implausible vertex count (SSE shapes index with u16).
+        if r.pos.saturating_add(gdata_size) > raw.len() {
+            return Err(NifError::InvalidFormat {
+                reason: "skin-partition global vertex data extends past block".into(),
+            });
+        }
+        if num_gverts > 0x2_0000 {
+            return Err(NifError::InvalidFormat {
+                reason: format!("skin-partition vertex count {num_gverts} is implausible"),
+            });
+        }
         if has_sp_vert {
             sp_verts = Some(Vec::with_capacity(num_gverts));
         }
@@ -1626,7 +1727,7 @@ pub(crate) fn read_block_bodies<R: Read + Seek>(
     r.seek(SeekFrom::Start(header.data_start))?;
     let mut bodies = Vec::with_capacity(header.block_sizes.len());
     for &size in &header.block_sizes {
-        let bytes = r.read_bytes(size as usize)?;
+        let bytes = read_checked_bytes(r, "block body size", size as usize)?;
         bodies.push(bytes);
     }
     Ok(bodies)
