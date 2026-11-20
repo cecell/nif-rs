@@ -205,6 +205,35 @@ pub enum ExtraDataPayload {
         /// `Controls Base Skeleton`.
         controls_base_skeleton: bool,
     },
+    /// `NiTextKeyExtraData`: animation text keys (`Key<string>`, linear).
+    TextKeys {
+        /// The keys, in order.
+        keys: Vec<TextKey>,
+    },
+    /// `BSBoneLODExtraData`.
+    BoneLod {
+        /// One entry per bone LOD.
+        bones: Vec<BoneLod>,
+    },
+    /// `BSDecalPlacementVectorExtraData` (a `NiFloatExtraData`): the float
+    /// and the number of points in each vector block (points and normals
+    /// themselves are not reported).
+    DecalPlacement {
+        /// The inherited `NiFloatExtraData` value.
+        value: f32,
+        /// Points per vector block.
+        vector_counts: Vec<u16>,
+    },
+    /// `NiBinaryExtraData`: only the size of the byte array is reported.
+    Binary {
+        /// `Data Size`.
+        data_len: usize,
+    },
+    /// `BSDistantObjectLargeRefExtraData` (SE).
+    LargeRef {
+        /// `Large Ref`.
+        large_ref: bool,
+    },
     /// `BSClothExtraData`: opaque cloth data, only its size is reported.
     Cloth {
         /// Total block body size in bytes.
@@ -215,6 +244,28 @@ pub enum ExtraDataPayload {
         /// Total block body size in bytes.
         byte_len: usize,
     },
+}
+
+/// One `NiTextKeyExtraData` key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextKey {
+    /// Time in seconds.
+    pub time: f32,
+    /// Header string-table index of the text (`-1` = none).
+    pub string_index: i32,
+    /// The resolved text (empty if the index is invalid).
+    pub value: String,
+}
+
+/// One `BSBoneLODExtraData` entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoneLod {
+    /// LOD distance.
+    pub distance: u32,
+    /// Header string-table index of the bone name.
+    pub name_index: i32,
+    /// The resolved bone name.
+    pub name: String,
 }
 
 /// One extra-data block with its owners.
@@ -370,10 +421,76 @@ pub(crate) fn decode_extra_data(
                 controls_base_skeleton: r.u8()? != 0,
             }
         }
-        _ => ExtraDataPayload::Unknown {
-            byte_len: raw.len(),
+        "NiTextKeyExtraData" => {
+            let n = r.u32()?;
+            let mut keys = Vec::new();
+            for _ in 0..n {
+                let time = r.f32()?;
+                let string_index = r.i32()?;
+                keys.push(TextKey {
+                    time,
+                    string_index,
+                    value: resolve(strings, string_index),
+                });
+            }
+            ExtraDataPayload::TextKeys { keys }
+        }
+        "BSBoneLODExtraData" => {
+            let n = r.u32()?;
+            let mut bones = Vec::new();
+            for _ in 0..n {
+                let distance = r.u32()?;
+                let name_index = r.i32()?;
+                bones.push(BoneLod {
+                    distance,
+                    name_index,
+                    name: resolve(strings, name_index),
+                });
+            }
+            ExtraDataPayload::BoneLod { bones }
+        }
+        "BSDecalPlacementVectorExtraData" => {
+            let value = r.f32()?;
+            let n = r.u16()?;
+            let mut vector_counts = Vec::new();
+            for _ in 0..n {
+                let nv = r.u16()?;
+                // points then normals, Vector3 each
+                r.skip_items(u32::from(nv), 24)?;
+                vector_counts.push(nv);
+            }
+            ExtraDataPayload::DecalPlacement {
+                value,
+                vector_counts,
+            }
+        }
+        "NiBinaryExtraData" => {
+            let n = r.u32()?;
+            r.skip(n as usize)?;
+            ExtraDataPayload::Binary {
+                data_len: n as usize,
+            }
+        }
+        "BSDistantObjectLargeRefExtraData" => ExtraDataPayload::LargeRef {
+            large_ref: r.u8()? != 0,
         },
+        _ => {
+            return Ok((
+                name_index,
+                ExtraDataPayload::Unknown {
+                    byte_len: raw.len(),
+                },
+            ));
+        }
     };
+    // Every decoded layout must land on the block end: bytes left over mean
+    // the layout is wrong for this file (the real-mesh sweep relies on it).
+    if r.remaining() != 0 {
+        return r.malformed(format!(
+            "{} bytes after the last decoded field",
+            r.remaining()
+        ));
+    }
     Ok((name_index, payload))
 }
 
@@ -586,6 +703,99 @@ mod tests {
         );
         assert_eq!(entry_point_names(positions[1].entry_points), ["Up"]);
         assert_eq!(animation_type_name(9), "Unknown(9)");
+    }
+
+    #[test]
+    fn text_keys_bone_lod_decal_binary_large_ref() {
+        // NiTextKeyExtraData: name, n, (time f32, string index) * n.
+        let mut raw = le(0).to_vec();
+        raw.extend(le(2));
+        raw.extend(0.5f32.to_le_bytes());
+        raw.extend(le(1));
+        raw.extend(1.25f32.to_le_bytes());
+        raw.extend((-1i32).to_le_bytes());
+        let (_, p) = decode_extra_data(0, "NiTextKeyExtraData", &raw, &strings()).unwrap();
+        assert_eq!(
+            p,
+            ExtraDataPayload::TextKeys {
+                keys: vec![
+                    TextKey {
+                        time: 0.5,
+                        string_index: 1,
+                        value: "hello".into()
+                    },
+                    TextKey {
+                        time: 1.25,
+                        string_index: -1,
+                        value: String::new()
+                    },
+                ]
+            }
+        );
+        // BSBoneLODExtraData: name, n, (distance u32, bone name index) * n.
+        let mut raw = le(0).to_vec();
+        raw.extend(le(1));
+        raw.extend(le(300));
+        raw.extend(le(2));
+        let (_, p) = decode_extra_data(0, "BSBoneLODExtraData", &raw, &strings()).unwrap();
+        assert_eq!(
+            p,
+            ExtraDataPayload::BoneLod {
+                bones: vec![BoneLod {
+                    distance: 300,
+                    name_index: 2,
+                    name: "INV".into()
+                }]
+            }
+        );
+        // BSDecalPlacementVectorExtraData: name, float, u16 blocks,
+        // (u16 n, n points, n normals) per block.
+        let mut raw = le(0).to_vec();
+        raw.extend(2.0f32.to_le_bytes());
+        raw.extend(2u16.to_le_bytes());
+        for n in [1u16, 2] {
+            raw.extend(n.to_le_bytes());
+            raw.extend(vec![0u8; n as usize * 24]);
+        }
+        let (_, p) = decode_extra_data(0, "BSDecalPlacementVectorExtraData", &raw, &strings())
+            .unwrap();
+        assert_eq!(
+            p,
+            ExtraDataPayload::DecalPlacement {
+                value: 2.0,
+                vector_counts: vec![1, 2]
+            }
+        );
+        // NiBinaryExtraData: name, ByteArray.
+        let mut raw = le(0).to_vec();
+        raw.extend(le(3));
+        raw.extend([9, 8, 7]);
+        let (_, p) = decode_extra_data(0, "NiBinaryExtraData", &raw, &strings()).unwrap();
+        assert_eq!(p, ExtraDataPayload::Binary { data_len: 3 });
+        // BSDistantObjectLargeRefExtraData (SE): name, bool.
+        let mut raw = le(0).to_vec();
+        raw.push(1);
+        let (_, p) =
+            decode_extra_data(0, "BSDistantObjectLargeRefExtraData", &raw, &strings()).unwrap();
+        assert_eq!(p, ExtraDataPayload::LargeRef { large_ref: true });
+    }
+
+    #[test]
+    fn decoded_types_must_end_exactly() {
+        // A layout that leaves bytes over is a wrong layout, not a success.
+        let mut raw = le(0).to_vec();
+        for v in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0] {
+            raw.extend(v.to_le_bytes());
+        }
+        assert!(decode_extra_data(0, "BSBound", &raw, &strings()).is_err());
+        let mut raw = le(0).to_vec();
+        raw.extend(le(1));
+        raw.push(0);
+        assert!(decode_extra_data(0, "BSXFlags", &raw, &strings()).is_err());
+        // A text-key count bomb fails on the first missing byte.
+        let mut raw = le(0).to_vec();
+        raw.extend(le(u32::MAX));
+        assert!(decode_extra_data(0, "NiTextKeyExtraData", &raw, &strings()).is_err());
     }
 
     #[test]

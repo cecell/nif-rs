@@ -691,7 +691,63 @@ fn schema_outputs() -> Vec<Value> {
         inspect(&skipped, ALL).unwrap(),
         inspect(&extra::extra_collision_mesh(100), ALL).unwrap(),
         inspect(&le_collision_mesh(), ALL).unwrap(),
+        inspect(&extra::more_extra_mesh(100), ALL).unwrap(),
     ]
+}
+
+#[test]
+fn extra_data_text_keys_bone_lod_decal_binary_large_ref() {
+    for bs in [100, 83] {
+        let v = inspect(
+            &extra::more_extra_mesh(bs),
+            WHAT_EXTRA_DATA | WHAT_STRINGS,
+        )
+        .unwrap();
+        for b in v["extra_data"]["blocks"].as_array().unwrap() {
+            assert!(b["error"].is_null(), "{b}");
+            assert_eq!(b["owners"], serde_json::json!([0]));
+        }
+        let keys = &block_of(&v, 1)["payload"];
+        assert_eq!(keys["kind"], "text_keys");
+        assert_eq!(
+            keys["keys"],
+            serde_json::json!([
+                { "time": 0.0, "string_index": 2, "value": "start" },
+                { "time": 2.5, "string_index": 3, "value": "end" },
+                { "time": 3.0, "string_index": null, "value": "" },
+            ])
+        );
+        let lod = &block_of(&v, 2)["payload"];
+        assert_eq!(lod["kind"], "bone_lod");
+        assert_eq!(lod["bones"][0]["distance"], 500);
+        assert_eq!(lod["bones"][0]["name"], "Bip01 Head");
+        let decal = &block_of(&v, 3)["payload"];
+        assert_eq!(decal["kind"], "decal_placement");
+        assert_eq!(decal["value"], 1.5);
+        assert_eq!(decal["vector_counts"], serde_json::json!([2, 1]));
+        assert_eq!(block_of(&v, 4)["payload"]["data_len"], 5);
+        let lr = block_of(&v, 5);
+        assert_eq!(lr["payload"]["large_ref"], true);
+        assert!(lr["name_index"].is_null());
+        // STRINGS: every text-key string and bone name, with block + field.
+        let strings = v["strings"]["blocks"].as_array().unwrap();
+        let find = |block: u64, field: &str| {
+            strings
+                .iter()
+                .find(|s| s["block"] == block && s["field"] == field)
+                .unwrap_or_else(|| panic!("no {field} string in block {block}"))
+                .clone()
+        };
+        assert_eq!(find(1, "text_keys[0]")["value"], "start");
+        assert_eq!(find(1, "text_keys[1]")["string_index"], 3);
+        assert!(
+            !strings
+                .iter()
+                .any(|s| s["block"] == 1 && s["field"] == "text_keys[2]"),
+            "a key without text lists no string"
+        );
+        assert_eq!(find(2, "bone_lod[0].name")["value"], "Bip01 Head");
+    }
 }
 
 #[test]

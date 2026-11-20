@@ -198,17 +198,78 @@ pub fn list_shape(subs: &[i32], material: u32) -> Blk {
     }
 }
 
-/// A constraint block: optional wrapped type (malleable), then the CInfo.
+/// A constraint block (nif.xml): bhkConstraint's CInfo first; a malleable
+/// constraint then carries its wrapped type and a second copy of the CInfo.
 pub fn constraint(ty: &'static str, wrapped: Option<u32>, a: i32, b_ent: i32) -> Blk {
-    let mut b = Vec::new();
+    let mut cinfo = Vec::new();
+    u(&mut cinfo, 2);
+    i(&mut cinfo, a);
+    i(&mut cinfo, b_ent);
+    u(&mut cinfo, 1);
+    let mut b = cinfo.clone();
     if let Some(w) = wrapped {
         u(&mut b, w);
+        b.extend_from_slice(&cinfo);
     }
-    u(&mut b, 2);
-    i(&mut b, a);
-    i(&mut b, b_ent);
-    u(&mut b, 1);
     Blk { ty, body: b }
+}
+
+/// Strings of [`more_extra_mesh`].
+pub const MORE_STRINGS: [&str; 8] = [
+    "Root", "Keys", "start", "end", "LOD", "Bip01 Head", "Decal", "Bin",
+];
+
+/// The extra-data kinds added in review (text keys, bone LOD, decal
+/// placement, binary, large ref), all on the root:
+///
+/// ```text
+/// 0 NiNode Root extra [1..=5]
+/// 1 NiTextKeyExtraData "Keys": (0.0 "start") (2.5 "end") (3.0 -1)
+/// 2 BSBoneLODExtraData "LOD": (500 "Bip01 Head")
+/// 3 BSDecalPlacementVectorExtraData "Decal": 1.5, blocks of 2 and 1 points
+/// 4 NiBinaryExtraData "Bin": 5 bytes
+/// 5 BSDistantObjectLargeRefExtraData (no name): true
+/// ```
+pub fn more_extra_mesh(bs: u32) -> Vec<u8> {
+    let mut keys = Vec::new();
+    u(&mut keys, 3);
+    for (t, s) in [(0.0f32, 2i32), (2.5, 3), (3.0, -1)] {
+        f(&mut keys, t);
+        i(&mut keys, s);
+    }
+    let mut lod = Vec::new();
+    u(&mut lod, 1);
+    u(&mut lod, 500);
+    i(&mut lod, 5);
+    let mut decal = Vec::new();
+    f(&mut decal, 1.5);
+    decal.extend_from_slice(&2u16.to_le_bytes());
+    for n in [2u16, 1] {
+        decal.extend_from_slice(&n.to_le_bytes());
+        decal.extend(vec![0u8; n as usize * 24]);
+    }
+    let mut bin = Vec::new();
+    u(&mut bin, 5);
+    bin.extend_from_slice(&[1, 2, 3, 4, 5]);
+    let blocks = vec![
+        node_x(
+            "NiNode",
+            0,
+            [0.0; 3],
+            IDENT_ROT,
+            1.0,
+            &[],
+            &[1, 2, 3, 4, 5],
+            -1,
+            None,
+        ),
+        named("NiTextKeyExtraData", 1, &keys),
+        named("BSBoneLODExtraData", 4, &lod),
+        named("BSDecalPlacementVectorExtraData", 6, &decal),
+        named("NiBinaryExtraData", 7, &bin),
+        named("BSDistantObjectLargeRefExtraData", -1, &[1]),
+    ];
+    build(bs, &MORE_STRINGS, &blocks)
 }
 
 /// LE `NiTriStripsData` (strips of a unit square: 4 verts, one strip 0 1 2 3).

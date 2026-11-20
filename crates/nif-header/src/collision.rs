@@ -1013,11 +1013,14 @@ fn convex_hull_tris(verts: &[[f32; 3]]) -> Vec<Tri> {
                 directed.insert((f[k], f[(k + 1) % 3]));
             }
         }
-        let horizon: Vec<(usize, usize)> = directed
+        let mut horizon: Vec<(usize, usize)> = directed
             .iter()
             .filter(|&&(a, b)| !directed.contains(&(b, a)))
             .copied()
             .collect();
+        // HashSet iteration order is random per instance: sort so the face
+        // (and triangle) order is the same on every run.
+        horizon.sort_unstable();
         let mut kept: Vec<[usize; 3]> = faces
             .iter()
             .zip(&visible)
@@ -1723,14 +1726,16 @@ fn decode_constraint(block: usize, ty: &str, raw: &[u8]) -> ConstraintInfo {
     };
     let mut r = Rd::new(block, ty, raw);
     let res = (|| -> Result<()> {
-        if ty == "bhkMalleableConstraint" {
-            info.wrapped_type = Some(r.u32()?);
-        }
-        // bhkConstraintCInfo: num entities, entity A, entity B, priority.
+        // bhkConstraint's bhkConstraintCInfo: num entities, entity A, entity
+        // B, priority (every constraint, the malleable wrapper included).
         let _n = r.u32()?;
         info.entity_a = Some(r.i32()?);
         info.entity_b = Some(r.i32()?);
         info.priority = Some(r.u32()?);
+        if ty == "bhkMalleableConstraint" {
+            // bhkMalleableConstraintCInfo starts with the wrapped type.
+            info.wrapped_type = Some(r.u32()?);
+        }
         Ok(())
     })();
     if let Err(e) = res {
@@ -1963,6 +1968,24 @@ mod tests {
     }
 
     #[test]
+    fn hull_output_is_deterministic() {
+        // The horizon used to be collected from a HashSet, so the face order
+        // (and with it the triangle order nif-ffi reports) changed run to run.
+        let mut s = 777u32;
+        let mut rnd = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            (s >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let v: Vec<[f32; 3]> = (0..80)
+            .map(|_| [rnd() * 4.0, rnd() * 3.0, rnd() * 2.0])
+            .collect();
+        let first = convex_hull_tris(&v);
+        for _ in 0..40 {
+            assert_eq!(convex_hull_tris(&v), first, "hull order differs between runs");
+        }
+    }
+
+    #[test]
     fn degenerate_inputs_give_no_hull() {
         assert!(convex_hull_tris(&[]).is_empty());
         assert!(convex_hull_tris(&[[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]).is_empty());
@@ -2144,11 +2167,16 @@ mod tests {
             (Some(4), Some(6), Some(1))
         );
         assert!(c.error.is_none());
-        let mut m = le(7).to_vec();
+        // nif.xml: bhkMalleableConstraint inherits bhkConstraint, so its own
+        // bhkConstraintCInfo comes FIRST; the wrapped type follows it (then a
+        // second copy of the CInfo inside bhkMalleableConstraintCInfo).
+        let mut m = raw.clone();
+        m.extend(le(7));
         m.extend(&raw);
         let c = decode_constraint(10, "bhkMalleableConstraint", &m);
         assert_eq!(c.wrapped_type, Some(7));
         assert_eq!((c.entity_a, c.entity_b), (Some(4), Some(6)));
+        assert_eq!(c.priority, Some(1));
         let c = decode_constraint(10, "bhkHingeConstraint", &raw[..6]);
         assert!(c.error.is_some());
     }

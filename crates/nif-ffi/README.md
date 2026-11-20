@@ -164,8 +164,9 @@ Array, one entry per shape in file (block index) order, no de-duplication:
 string-table index), `textures[N]` (texture set slot N, inline, index null),
 `source_texture` (effect shader, inline), `string_data` (`NiStringExtraData`
 value, index), `behavior_graph_file` (`BSBehaviorGraphExtraData`, index),
-`strings[N]` (`NiStringsExtraData`, inline, index null). Controller names are
-not listed.
+`strings[N]` (`NiStringsExtraData`, inline, index null), `text_keys[N]`
+(`NiTextKeyExtraData` key N's text, index), `bone_lod[N].name`
+(`BSBoneLODExtraData` bone name, index). Controller names are not listed.
 
 ### `skin`
 
@@ -185,7 +186,9 @@ Array, one entry per skinned shape:
 Every extra-data block (`NiStringExtraData`, `NiIntegerExtraData`, `BSXFlags`,
 `NiBooleanExtraData`, `NiFloatExtraData`, `NiStringsExtraData`, `BSInvMarker`,
 `BSBound`, `BSFurnitureMarker[Node]`, `BSBehaviorGraphExtraData`,
-`BSClothExtraData`, and any block a node / shape names in its extra-data list;
+`NiTextKeyExtraData`, `BSBoneLODExtraData`, `BSDecalPlacementVectorExtraData`,
+`NiBinaryExtraData`, `BSDistantObjectLargeRefExtraData`, `BSClothExtraData`,
+and any block a node / shape names in its extra-data list;
 other types are `kind: "unknown"` with their size), then convenience lists. The
 `payload` object has a `kind` and the keys of that kind (one line per kind):
 
@@ -201,6 +204,10 @@ other types are `kind: "unknown"` with their size), then convenience lists. The
                          | { "kind": "bound", "center": [x,y,z], "half_extents": [x,y,z] }
                          | { "kind": "furniture_marker", "positions": [ <furniture position, below> ] }
                          | { "kind": "behavior_graph", "file": "", "file_index": i, "controls_base_skeleton": false }
+                         | { "kind": "text_keys", "keys": [ { "time": 0.0, "string_index": i | null, "value": "" } ] }
+                         | { "kind": "bone_lod", "bones": [ { "distance": n, "name_index": i | null, "name": "" } ] }
+                         | { "kind": "decal_placement", "value": 0.0, "vector_counts": [ n ] }
+                         | { "kind": "binary", "data_len": n } | { "kind": "large_ref", "large_ref": false }
                          | { "kind": "cloth", "byte_len": n } | { "kind": "unknown", "byte_len": n },
                 "error": null | "<decode failure>" } ],
   "objects": [ { "block": i, "name": "", "type": "", "extra_data_refs": [ i ] } ],
@@ -227,7 +234,14 @@ Facts and decisions:
    of each node / shape block (`nif-header` now keeps them:
    `NifFile::object_links`). Extra data nothing names has `owners: []`.
 4. `BSClothExtraData` is opaque: only `byte_len` (the whole block body) is given.
+   `NiBinaryExtraData` gives only `data_len`; `BSDecalPlacementVectorExtraData`
+   gives its float and the point count of each vector block (not the points).
 5. Never fatal: a payload that fails to decode is `kind: "unknown"` with `error`.
+   **Every decoded kind must end exactly at the block end** -- bytes left over
+   are an `error`, not a success -- so the real-mesh sweep (no `error` on any
+   loose mesh) is a layout proof for each type it met.
+6. `NiTextKeyExtraData` keys are `Key<string>` with linear interpolation:
+   `time` (seconds) + a string-table index per key.
 
 ### `collision`
 

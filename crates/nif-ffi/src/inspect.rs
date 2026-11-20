@@ -821,6 +821,24 @@ fn strings_section(nif: &NifFile, extras: &NifExtras) -> Value {
                     push(&format!("strings[{k}]"), None, v);
                 }
             }
+            ExtraDataPayload::TextKeys { keys } => {
+                for (k, key) in keys.iter().enumerate() {
+                    if key.string_index >= 0 && resolve(key.string_index).is_some() {
+                        push(
+                            &format!("text_keys[{k}]"),
+                            Some(key.string_index),
+                            &key.value,
+                        );
+                    }
+                }
+            }
+            ExtraDataPayload::BoneLod { bones } => {
+                for (k, b) in bones.iter().enumerate() {
+                    if b.name_index >= 0 && resolve(b.name_index).is_some() {
+                        push(&format!("bone_lod[{k}].name"), Some(b.name_index), &b.name);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -910,6 +928,32 @@ fn payload_json(p: &ExtraDataPayload) -> Value {
             "kind": "behavior_graph", "file": file, "file_index": file_index,
             "controls_base_skeleton": controls_base_skeleton,
         }),
+        ExtraDataPayload::TextKeys { keys } => json!({
+            "kind": "text_keys",
+            "keys": keys.iter().map(|k| json!({
+                "time": jf(k.time),
+                "string_index": if k.string_index >= 0 { json!(k.string_index) } else { Value::Null },
+                "value": k.value,
+            })).collect::<Vec<_>>(),
+        }),
+        ExtraDataPayload::BoneLod { bones } => json!({
+            "kind": "bone_lod",
+            "bones": bones.iter().map(|b| json!({
+                "distance": b.distance,
+                "name_index": if b.name_index >= 0 { json!(b.name_index) } else { Value::Null },
+                "name": b.name,
+            })).collect::<Vec<_>>(),
+        }),
+        ExtraDataPayload::DecalPlacement {
+            value,
+            vector_counts,
+        } => json!({
+            "kind": "decal_placement", "value": jf(*value), "vector_counts": vector_counts,
+        }),
+        ExtraDataPayload::Binary { data_len } => json!({ "kind": "binary", "data_len": data_len }),
+        ExtraDataPayload::LargeRef { large_ref } => {
+            json!({ "kind": "large_ref", "large_ref": large_ref })
+        }
         ExtraDataPayload::Cloth { byte_len } => json!({ "kind": "cloth", "byte_len": byte_len }),
         ExtraDataPayload::Unknown { byte_len } => {
             json!({ "kind": "unknown", "byte_len": byte_len })
