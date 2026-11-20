@@ -476,6 +476,105 @@ fn real_meshes_extra_data_and_collision_sweep() {
     );
 }
 
+/// Plausibility of decoded values on real files: furniture positions, inventory
+/// markers on weapons, rigid-body dynamics by layer. Prints only; the asserts
+/// are the coarse "this is clearly the right field" checks.
+/// `cargo test -p nif-ffi --release --test real_meshes -- --ignored --nocapture plausibility`
+#[test]
+#[ignore = "reads the live Skyrim Data folder (SKYRIM_DATA_PATH)"]
+fn real_values_plausibility() {
+    use nif_header::collision::layer_name;
+    use nif_header::extra_data::ExtraDataPayload;
+    use std::collections::BTreeMap;
+    let Some(files) = loose_meshes() else {
+        eprintln!("SKIP: SKYRIM_DATA_PATH not set");
+        return;
+    };
+    let (mut furn_shown, mut inv_shown) = (0, 0);
+    let (mut headings, mut heading_out_of_range) = (0usize, 0usize);
+    let mut anim: BTreeMap<u16, usize> = BTreeMap::new();
+    let mut zooms: Vec<f32> = Vec::new();
+    // per layer: (bodies, mass == 0, friction values)
+    let mut by_layer: BTreeMap<&str, (usize, usize, Vec<f32>)> = BTreeMap::new();
+    for p in &files {
+        let Ok(bytes) = std::fs::read(p) else {
+            continue;
+        };
+        let Ok(nif) = NifFile::from_bytes(&bytes, "") else {
+            continue;
+        };
+        let lower = p.to_string_lossy().to_lowercase();
+        for b in nif.extra_data().blocks {
+            match &b.payload {
+                ExtraDataPayload::FurnitureMarker { positions } => {
+                    for q in positions {
+                        headings += 1;
+                        if !(q.heading.abs() <= 2.0 * std::f32::consts::PI + 1e-3) {
+                            heading_out_of_range += 1;
+                            eprintln!("HEADING {} {}: {}", p.display(), b.block, q.heading);
+                        }
+                        *anim.entry(q.animation_type).or_default() += 1;
+                    }
+                    if furn_shown < 4 {
+                        furn_shown += 1;
+                        eprintln!("FURN {}: {positions:?}", p.display());
+                    }
+                }
+                ExtraDataPayload::InvMarker { rotation, zoom } => {
+                    zooms.push(*zoom);
+                    if lower.contains("\\weapons\\") && inv_shown < 4 {
+                        inv_shown += 1;
+                        eprintln!("INV {}: rotation {rotation:?} zoom {zoom}", p.display());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for o in nif.collision().objects {
+            let Some(rb) = o.body else { continue };
+            let Some(d) = rb.dynamics else { continue };
+            let e = by_layer.entry(layer_name(rb.layer)).or_default();
+            e.0 += 1;
+            if d.mass == 0.0 {
+                e.1 += 1;
+            }
+            e.2.push(d.friction);
+        }
+    }
+    zooms.sort_by(f32::total_cmp);
+    eprintln!(
+        "furniture positions {headings}, |heading| > 2pi {heading_out_of_range}, animation types {anim:?}"
+    );
+    eprintln!(
+        "inv markers {}: zoom min {:?} median {:?} max {:?}",
+        zooms.len(),
+        zooms.first(),
+        zooms.get(zooms.len() / 2),
+        zooms.last()
+    );
+    for (layer, (n, m0, fr)) in &mut by_layer {
+        fr.sort_by(f32::total_cmp);
+        eprintln!(
+            "layer {layer}: bodies {n}, mass 0: {m0}, friction median {:?}",
+            fr.get(fr.len() / 2)
+        );
+    }
+    // Measured 2026-11-20: 12 of 1,093 positions exceed 2 pi, all in one mod
+    // (Campfire: `_camp_*campfirebase.nif`, `CampDummy.nif`) whose author
+    // stored DEGREES (30, 20.6, 160.35). The field is radians everywhere else.
+    assert!(
+        heading_out_of_range * 50 < headings,
+        "heading is not radians: {heading_out_of_range} of {headings}"
+    );
+    let st = &by_layer["STATIC"];
+    assert!(
+        st.1 * 10 >= st.0 * 9,
+        "static bodies should be massless: {} of {}",
+        st.1,
+        st.0
+    );
+}
+
 /// Rotation as a true row-major matrix (`x' = r0*x + r1*y + r2*z`).
 #[derive(Clone, Copy, Debug)]
 struct Xf {
