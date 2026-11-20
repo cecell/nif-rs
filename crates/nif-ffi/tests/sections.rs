@@ -1017,48 +1017,31 @@ fn collision_reports_constraints_and_unknown_blocks_without_failing() {
     assert!(v["collision"]["aabb"].is_null());
 }
 
-/// 83 / LE strips shapes (no real file was available: nif.xml layouts only).
 fn le_collision_mesh() -> Vec<u8> {
-    let square = [
-        [0.0, 0.0, 0.0],
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [1.0, 1.0, 0.0],
-    ];
-    let tri6 = [
-        [0.0, 0.0, 0.0],
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [1.0, 0.0, 1.0],
-        [0.0, 1.0, 1.0],
-    ];
-    let blocks = vec![
-        extra::node_x(
-            "NiNode",
-            0,
-            [0.0; 3],
-            IDENT_ROT,
-            1.0,
-            &[1, 2],
-            &[],
-            -1,
-            None,
-        ),
-        extra::node_x("NiNode", 0, [0.0; 3], IDENT_ROT, 1.0, &[], &[], 3, None),
-        extra::node_x("NiNode", 0, [0.0; 3], IDENT_ROT, 1.0, &[], &[], 6, None),
-        extra::collision_object("bhkCollisionObject", 1, 4),
-        extra::rigid_body("bhkRigidBody", 5, 1, [0.0; 3], &[]),
-        extra::ni_tri_strips_shape(0xAAAA, 11),
-        extra::collision_object("bhkCollisionObject", 2, 7),
-        extra::rigid_body("bhkRigidBody", 12, 1, [0.0; 3], &[]),
-        extra::packed_strips_shape(9),
-        extra::packed_strips_data(&tri6, 100, 200),
-        extra::multi_sphere_shape(0xBB, &[([0.0; 3], 0.5), ([1.0, 0.0, 0.0], 0.25)]),
-        extra::tri_strips_data(&square, &[0, 1, 2, 3]),
-        extra::list_shape(&[8, 10], 7),
-    ];
-    build(83, &["Root"], &blocks)
+    extra::le_collision_mesh()
+}
+
+#[test]
+fn compressed_mesh_chunk_and_big_triangles_with_materials() {
+    let v = inspect(&extra::compressed_mesh_mesh(), WHAT_COLLISION).unwrap();
+    let o = object_of(&v, 1);
+    assert_eq!(o["unsupported"], serde_json::json!([]));
+    assert_eq!(o["triangle_count"], 2);
+    assert_eq!(o["shape_tree"]["type"], "bhkMoppBvTreeShape");
+    let cms = &o["shape_tree"]["children"][0];
+    assert_eq!(cms["type"], "bhkCompressedMeshShape");
+    assert_eq!(cms["children"][0]["type"], "bhkCompressedMeshShapeData");
+    // big tri (0..1 m on x/y) and chunk tri (offset 1 m in z), both x units.
+    let u = extra::U;
+    assert_eq!(f32s(&o["aabb"]["min"]), [0.0, 0.0, 0.0]);
+    assert_eq!(f32s(&o["aabb"]["max"]), [u, u, u]);
+    let mats: Vec<u64> = o["materials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["material"].as_u64().unwrap())
+        .collect();
+    assert_eq!(mats, [0x1111, 0x2222]);
 }
 
 #[test]

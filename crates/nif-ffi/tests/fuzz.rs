@@ -89,6 +89,21 @@ fn corpus() -> Vec<(String, Vec<u8>)> {
             "synthetic-extra-collision-le".to_string(),
             common::extra::extra_collision_mesh(83),
         ),
+        // Review additions: text keys / bone LOD / decal / binary / large
+        // ref; the LE strips, packed strips and multi-sphere shapes; an SE
+        // compressed mesh (chunk + big triangle counts).
+        (
+            "synthetic-more-extra-se".to_string(),
+            common::extra::more_extra_mesh(100),
+        ),
+        (
+            "synthetic-le-collision".to_string(),
+            common::extra::le_collision_mesh(),
+        ),
+        (
+            "synthetic-compressed-mesh".to_string(),
+            common::extra::compressed_mesh_mesh(),
+        ),
     ];
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../render-view/fixtures/facegen-repro/mod2_00013269.nif");

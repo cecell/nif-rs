@@ -214,6 +214,138 @@ pub fn constraint(ty: &'static str, wrapped: Option<u32>, a: i32, b_ent: i32) ->
     Blk { ty, body: b }
 }
 
+/// 83 / LE strips shapes: node 1 -> object 3 (bhkNiTriStripsShape over
+/// NiTriStripsData 11), node 2 -> object 6 (list 12 of packed strips 8 + data
+/// 9, and a multi-sphere 10).
+pub fn le_collision_mesh() -> Vec<u8> {
+    let square = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0],
+    ];
+    let tri6 = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ];
+    let blocks = vec![
+        node_x(
+            "NiNode",
+            0,
+            [0.0; 3],
+            IDENT_ROT,
+            1.0,
+            &[1, 2],
+            &[],
+            -1,
+            None,
+        ),
+        node_x("NiNode", 0, [0.0; 3], IDENT_ROT, 1.0, &[], &[], 3, None),
+        node_x("NiNode", 0, [0.0; 3], IDENT_ROT, 1.0, &[], &[], 6, None),
+        collision_object("bhkCollisionObject", 1, 4),
+        rigid_body("bhkRigidBody", 5, 1, [0.0; 3], &[]),
+        ni_tri_strips_shape(0xAAAA, 11),
+        collision_object("bhkCollisionObject", 2, 7),
+        rigid_body("bhkRigidBody", 12, 1, [0.0; 3], &[]),
+        packed_strips_shape(9),
+        packed_strips_data(&tri6, 100, 200),
+        multi_sphere_shape(0xBB, &[([0.0; 3], 0.5), ([1.0, 0.0, 0.0], 0.25)]),
+        tri_strips_data(&square, &[0, 1, 2, 3]),
+        list_shape(&[8, 10], 7),
+    ];
+    build(83, &["Root"], &blocks)
+}
+
+/// SE compressed mesh: root -> object 1 -> body 2 -> MOPP 3 ->
+/// bhkCompressedMeshShape 4 -> data 5 with one big triangle (chunk material
+/// 0 = 0x1111) and one chunk with one list triangle 1 m up (material 1 =
+/// 0x2222).
+pub fn compressed_mesh_mesh() -> Vec<u8> {
+    let mut cms = Vec::new();
+    i(&mut cms, 0); // target
+    u(&mut cms, 0); // user data
+    f(&mut cms, 0.005); // radius
+    f(&mut cms, 0.0);
+    for c in [1.0, 1.0, 1.0, 0.0] {
+        f(&mut cms, c);
+    }
+    f(&mut cms, 0.005);
+    for c in [1.0, 1.0, 1.0, 0.0] {
+        f(&mut cms, c);
+    }
+    i(&mut cms, 5); // data
+    let mut d = Vec::new();
+    d.extend_from_slice(&[0u8; 16]); // bits per index / width / masks
+    f(&mut d, 0.001); // error
+    for c in [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0] {
+        f(&mut d, c);
+    }
+    d.extend_from_slice(&[0, 0]); // welding type, material type
+    for _ in 0..3 {
+        u(&mut d, 0); // materials 32 / 16 / 8
+    }
+    u(&mut d, 2); // chunk materials
+    for m in [0x1111u32, 0x2222] {
+        u(&mut d, m);
+        u(&mut d, 0);
+    }
+    u(&mut d, 0); // named materials
+    u(&mut d, 1); // chunk transforms
+    for c in [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] {
+        f(&mut d, c);
+    }
+    u(&mut d, 3); // big verts
+    for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+        for c in [v[0], v[1], v[2], 0.0] {
+            f(&mut d, c);
+        }
+    }
+    u(&mut d, 1); // big tris
+    for k in [0u16, 1, 2] {
+        d.extend_from_slice(&k.to_le_bytes());
+    }
+    u(&mut d, 0); // material word -> chunk_materials[0]
+    d.extend_from_slice(&0u16.to_le_bytes()); // welding
+    u(&mut d, 1); // chunks
+    for c in [0.0, 0.0, 1.0, 0.0] {
+        f(&mut d, c); // chunk origin 1 m up
+    }
+    u(&mut d, 1); // material index
+    d.extend_from_slice(&0xFFFFu16.to_le_bytes()); // reference
+    d.extend_from_slice(&0u16.to_le_bytes()); // transform index
+    u(&mut d, 9); // vertex u16 count
+    for q in [0u16, 0, 0, 1000, 0, 0, 0, 1000, 0] {
+        d.extend_from_slice(&q.to_le_bytes());
+    }
+    u(&mut d, 3);
+    for k in [0u16, 1, 2] {
+        d.extend_from_slice(&k.to_le_bytes());
+    }
+    u(&mut d, 0); // strips
+    u(&mut d, 1); // welding
+    d.extend_from_slice(&0u16.to_le_bytes());
+    u(&mut d, 0); // convex piece A
+    let blocks = vec![
+        node_x("NiNode", 0, [0.0; 3], IDENT_ROT, 1.0, &[], &[], 1, None),
+        collision_object("bhkCollisionObject", 0, 2),
+        rigid_body("bhkRigidBody", 3, 1, [0.0; 3], &[]),
+        mopp(4),
+        Blk {
+            ty: "bhkCompressedMeshShape",
+            body: cms,
+        },
+        Blk {
+            ty: "bhkCompressedMeshShapeData",
+            body: d,
+        },
+    ];
+    build(100, &["Root"], &blocks)
+}
+
 /// Strings of [`more_extra_mesh`].
 pub const MORE_STRINGS: [&str; 8] = [
     "Root", "Keys", "start", "end", "LOD", "Bip01 Head", "Decal", "Bin",
