@@ -1,0 +1,649 @@
+//! Typed extra-data decode (BSXFlags, strings, inventory marker, bound,
+//! furniture markers, behaviour graph, ...) and the `NiObjectNET` /
+//! `NiAVObject` links that say which scene object owns which extra data.
+//!
+//! Layouts are `nif.xml` (Skyrim LE = BS version 83, SE = 100; they do not
+//! differ for any block decoded here: `BS_GT_FO3` is `bsver > 34`, so a
+//! `FurniturePosition` is `offset, heading, animation type, entry properties`
+//! in both). Extra-data blocks are kept as [`NifBlock::Other`] raw bytes by the
+//! main parser; this module decodes them on demand.
+
+use crate::NifFile;
+use crate::blockread::{BlockDecodeError, Rd};
+use crate::blocks::NifBlock;
+
+/// What a node / shape block points at besides its children.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectLinks {
+    /// `NiObjectNET` extra-data block refs (`-1` entries are possible).
+    pub extra_data_refs: Vec<i32>,
+    /// `NiObjectNET` controller ref (`-1` = none).
+    pub controller_ref: i32,
+    /// `NiAVObject` collision-object ref (`-1` = none).
+    pub collision_ref: i32,
+    /// `BSValueNode` payload; `None` for every other block type.
+    pub value_node: Option<ValueNodeData>,
+}
+
+/// The two fields a `BSValueNode` adds to a `NiNode` (an addon node's index
+/// is its `value`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValueNodeData {
+    /// `Value` (the addon-node index an `ADDN` record refers to).
+    pub value: u32,
+    /// `BSValueNodeFlags`: bit 0 BillboardWorldZ, bit 1 UsePlayerAdjust.
+    pub flags: u8,
+}
+
+/// Decode the `NiObjectNET` + `NiAVObject` prefix of a node or shape block
+/// (and, for a `BSValueNode`, the trailing value + flags).
+pub(crate) fn parse_object_links(
+    block: usize,
+    type_name: &str,
+    raw: &[u8],
+) -> Result<ObjectLinks, BlockDecodeError> {
+    let mut r = Rd::new(block, type_name, raw);
+    let _name = r.i32()?;
+    let n_extra = r.u32()?;
+    let mut extra_data_refs = Vec::new();
+    for _ in 0..n_extra {
+        extra_data_refs.push(r.i32()?);
+    }
+    let controller_ref = r.i32()?;
+    // flags (u16 + 2 pad), translation, rotation, scale
+    r.skip(4 + 12 + 36 + 4)?;
+    let collision_ref = r.i32()?;
+    let mut value_node = None;
+    if type_name == "BSValueNode" {
+        let n_children = r.u32()?;
+        r.skip_items(n_children, 4)?;
+        let n_effects = r.u32()?;
+        r.skip_items(n_effects, 4)?;
+        value_node = Some(ValueNodeData {
+            value: r.u32()?,
+            flags: r.u8()?,
+        });
+        if r.remaining() != 0 {
+            return r.malformed(format!(
+                "{} bytes after the BSValueNode fields",
+                r.remaining()
+            ));
+        }
+    }
+    Ok(ObjectLinks {
+        extra_data_refs,
+        controller_ref,
+        collision_ref,
+        value_node,
+    })
+}
+
+/// One `FurniturePosition` (`BSFurnitureMarker[Node]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FurniturePosition {
+    /// Offset in the marker's space (NIF units).
+    pub offset: [f32; 3],
+    /// Rotation about z in radians.
+    pub heading: f32,
+    /// `AnimationType`: 1 Sit, 2 Sleep, 4 Lean.
+    pub animation_type: u16,
+    /// `FurnitureEntryPoints` bits: 0 Front, 1 Behind, 2 Right, 3 Left, 4 Up.
+    pub entry_points: u16,
+}
+
+/// Names of the set `FurnitureEntryPoints` bits, in bit order (an unnamed set
+/// bit is reported as `"bit<N>"`).
+pub fn entry_point_names(bits: u16) -> Vec<String> {
+    const NAMES: [&str; 5] = ["Front", "Behind", "Right", "Left", "Up"];
+    (0..16)
+        .filter(|b| bits & (1 << b) != 0)
+        .map(|b| {
+            NAMES
+                .get(b)
+                .map_or_else(|| format!("bit{b}"), |n| n.to_string())
+        })
+        .collect()
+}
+
+/// `AnimationType` name (`"Unknown(N)"` for values nif.xml does not name).
+pub fn animation_type_name(v: u16) -> String {
+    match v {
+        1 => "Sit".into(),
+        2 => "Sleep".into(),
+        4 => "Lean".into(),
+        other => format!("Unknown({other})"),
+    }
+}
+
+/// Names of the set `BSXFlags` bits (Skyrim names, nif.xml).
+pub fn bsx_flag_names(flags: u32) -> Vec<&'static str> {
+    const NAMES: [&str; 14] = [
+        "Animated",
+        "Havok",
+        "Ragdoll",
+        "Complex",
+        "Addon",
+        "EditorMarker",
+        "Dynamic",
+        "Articulated",
+        "IKTarget",
+        "ExternalEmit",
+        "MagicShaderParticles",
+        "Lights",
+        "Breakable",
+        "SearchedBreakable",
+    ];
+    NAMES
+        .iter()
+        .enumerate()
+        .filter(|(b, _)| flags & (1 << b) != 0)
+        .map(|(_, n)| *n)
+        .collect()
+}
+
+/// Decoded payload of one extra-data block.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExtraDataPayload {
+    /// `BSXFlags` (name `BSX`).
+    BsxFlags {
+        /// The flag word.
+        flags: u32,
+    },
+    /// `NiIntegerExtraData`.
+    Integer {
+        /// The value.
+        value: u32,
+    },
+    /// `NiBooleanExtraData`.
+    Boolean {
+        /// The value.
+        value: bool,
+    },
+    /// `NiFloatExtraData`.
+    Float {
+        /// The value.
+        value: f32,
+    },
+    /// `NiStringExtraData`.
+    String {
+        /// Header string-table index of the value (`-1` = none).
+        string_index: i32,
+        /// The resolved string (empty if the index is invalid).
+        value: String,
+    },
+    /// `NiStringsExtraData`.
+    Strings {
+        /// The inline strings, in order.
+        values: Vec<String>,
+    },
+    /// `BSInvMarker`: inventory view rotation (raw shorts, /1000 radians in
+    /// the engine) and zoom.
+    InvMarker {
+        /// Rotation X, Y, Z as stored.
+        rotation: [u16; 3],
+        /// Zoom factor.
+        zoom: f32,
+    },
+    /// `BSBound`.
+    Bound {
+        /// Box centre.
+        center: [f32; 3],
+        /// Half-extents ("dimensions from centre").
+        half_extents: [f32; 3],
+    },
+    /// `BSFurnitureMarker` / `BSFurnitureMarkerNode`.
+    FurnitureMarker {
+        /// The marker positions.
+        positions: Vec<FurniturePosition>,
+    },
+    /// `BSBehaviorGraphExtraData`.
+    BehaviorGraph {
+        /// Header string-table index of the .hkx path (`-1` = none).
+        file_index: i32,
+        /// The resolved path.
+        file: String,
+        /// `Controls Base Skeleton`.
+        controls_base_skeleton: bool,
+    },
+    /// `BSClothExtraData`: opaque cloth data, only its size is reported.
+    Cloth {
+        /// Total block body size in bytes.
+        byte_len: usize,
+    },
+    /// An extra-data block of a type this module does not decode.
+    Unknown {
+        /// Total block body size in bytes.
+        byte_len: usize,
+    },
+}
+
+/// One extra-data block with its owners.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtraDataBlock {
+    /// Block index.
+    pub block: usize,
+    /// Block type string.
+    pub block_type: String,
+    /// Header string-table index of the block's `Name` (`-1` = none or the
+    /// type has no name field).
+    pub name_index: i32,
+    /// Resolved name (empty when none).
+    pub name: String,
+    /// Block indices of the nodes / shapes whose extra-data list names this
+    /// block, in block order (empty when nothing references it).
+    pub owners: Vec<usize>,
+    /// Decoded payload.
+    pub payload: ExtraDataPayload,
+    /// Set when the payload decode failed (the payload is then `Unknown`).
+    pub error: Option<String>,
+}
+
+/// A `BSValueNode` (addon node).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AddonNode {
+    /// Block index.
+    pub block: usize,
+    /// Node name.
+    pub name: String,
+    /// Block type (always `BSValueNode`).
+    pub block_type: String,
+    /// `Value`: the addon-node index.
+    pub value: u32,
+    /// `BSValueNodeFlags`.
+    pub flags: u8,
+}
+
+/// One furniture position with the block it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FurnitureMarkerEntry {
+    /// Block index of the `BSFurnitureMarker[Node]`.
+    pub block: usize,
+    /// Position index within the block.
+    pub index: usize,
+    /// The position.
+    pub position: FurniturePosition,
+}
+
+/// Everything [`NifFile::extra_data`] reports.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExtraDataInfo {
+    /// Every extra-data block, in block order.
+    pub blocks: Vec<ExtraDataBlock>,
+    /// Every `BSValueNode`, in block order.
+    pub addon_nodes: Vec<AddonNode>,
+    /// Every furniture position, in block order.
+    pub furniture_markers: Vec<FurnitureMarkerEntry>,
+}
+
+/// Block types that are extra data although their name does not end in
+/// `ExtraData`.
+fn is_extra_data_type(t: &str) -> bool {
+    t.ends_with("ExtraData")
+        || matches!(
+            t,
+            "BSBound"
+                | "BSFurnitureMarker"
+                | "BSFurnitureMarkerNode"
+                | "BSInvMarker"
+                | "BSXFlags"
+                | "BSConnectPoint::Parents"
+                | "BSConnectPoint::Children"
+        )
+}
+
+fn resolve(strings: &[String], idx: i32) -> String {
+    usize::try_from(idx)
+        .ok()
+        .and_then(|u| strings.get(u))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Decode one extra-data body. Returns `(name_index, payload)`.
+pub(crate) fn decode_extra_data(
+    block: usize,
+    ty: &str,
+    raw: &[u8],
+    strings: &[String],
+) -> Result<(i32, ExtraDataPayload), BlockDecodeError> {
+    let mut r = Rd::new(block, ty, raw);
+    if ty == "BSClothExtraData" {
+        // BSExtraData: no name field.
+        return Ok((
+            -1,
+            ExtraDataPayload::Cloth {
+                byte_len: raw.len(),
+            },
+        ));
+    }
+    let name_index = r.i32()?;
+    let payload = match ty {
+        "BSXFlags" => ExtraDataPayload::BsxFlags { flags: r.u32()? },
+        "NiIntegerExtraData" => ExtraDataPayload::Integer { value: r.u32()? },
+        "NiBooleanExtraData" => ExtraDataPayload::Boolean {
+            value: r.u8()? != 0,
+        },
+        "NiFloatExtraData" => ExtraDataPayload::Float { value: r.f32()? },
+        "NiStringExtraData" => {
+            let string_index = r.i32()?;
+            ExtraDataPayload::String {
+                string_index,
+                value: resolve(strings, string_index),
+            }
+        }
+        "NiStringsExtraData" => {
+            let n = r.u32()?;
+            let mut values = Vec::new();
+            for _ in 0..n {
+                let len = r.u32()? as usize;
+                let bytes = r.take(len)?;
+                values.push(crate::decode_nif_string(bytes));
+            }
+            ExtraDataPayload::Strings { values }
+        }
+        "BSInvMarker" => ExtraDataPayload::InvMarker {
+            rotation: [r.u16()?, r.u16()?, r.u16()?],
+            zoom: r.f32()?,
+        },
+        "BSBound" => ExtraDataPayload::Bound {
+            center: r.v3()?,
+            half_extents: r.v3()?,
+        },
+        "BSFurnitureMarker" | "BSFurnitureMarkerNode" => {
+            let n = r.u32()?;
+            let mut positions = Vec::new();
+            for _ in 0..n {
+                positions.push(FurniturePosition {
+                    offset: r.v3()?,
+                    heading: r.f32()?,
+                    animation_type: r.u16()?,
+                    entry_points: r.u16()?,
+                });
+            }
+            ExtraDataPayload::FurnitureMarker { positions }
+        }
+        "BSBehaviorGraphExtraData" => {
+            let file_index = r.i32()?;
+            ExtraDataPayload::BehaviorGraph {
+                file_index,
+                file: resolve(strings, file_index),
+                controls_base_skeleton: r.u8()? != 0,
+            }
+        }
+        _ => ExtraDataPayload::Unknown {
+            byte_len: raw.len(),
+        },
+    };
+    Ok((name_index, payload))
+}
+
+impl NifFile {
+    /// Decode every extra-data block, the owner of each (from the nodes' and
+    /// shapes' `NiObjectNET` extra-data lists), the `BSValueNode` addon nodes
+    /// and the furniture positions. Never fails: a block whose payload cannot
+    /// be decoded is reported with `error` set and an `Unknown` payload.
+    pub fn extra_data(&self) -> ExtraDataInfo {
+        let n = self.blocks.len();
+        let mut owners: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (i, links) in self.object_links.iter().enumerate() {
+            let Some(l) = links else { continue };
+            for &r in &l.extra_data_refs {
+                if let Ok(u) = usize::try_from(r)
+                    && u < n
+                    && !owners[u].contains(&i)
+                {
+                    owners[u].push(i);
+                }
+            }
+        }
+        let mut info = ExtraDataInfo::default();
+        for (i, b) in self.blocks.iter().enumerate() {
+            // BSValueNode is a decoded node; report it as an addon node.
+            if let NifBlock::Node(node) = b
+                && let Some(v) = self.object_links.get(i).and_then(|l| l.as_ref())
+                && let Some(vn) = v.value_node
+            {
+                info.addon_nodes.push(AddonNode {
+                    block: i,
+                    name: node.name.clone(),
+                    block_type: node.block_type.clone(),
+                    value: vn.value,
+                    flags: vn.flags,
+                });
+            }
+            let NifBlock::Other { block_type, raw } = b else {
+                continue;
+            };
+            if !is_extra_data_type(block_type) && owners[i].is_empty() {
+                continue;
+            }
+            let (name_index, payload, error) =
+                match decode_extra_data(i, block_type, raw, &self.strings) {
+                    Ok((ni, p)) => (ni, p, None),
+                    Err(e) => (
+                        -1,
+                        ExtraDataPayload::Unknown {
+                            byte_len: raw.len(),
+                        },
+                        Some(e.to_string()),
+                    ),
+                };
+            if let ExtraDataPayload::FurnitureMarker { positions } = &payload {
+                for (index, p) in positions.iter().enumerate() {
+                    info.furniture_markers.push(FurnitureMarkerEntry {
+                        block: i,
+                        index,
+                        position: *p,
+                    });
+                }
+            }
+            info.blocks.push(ExtraDataBlock {
+                block: i,
+                block_type: block_type.clone(),
+                name_index,
+                name: resolve(&self.strings, name_index),
+                owners: std::mem::take(&mut owners[i]),
+                payload,
+                error,
+            });
+        }
+        info
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn le(v: u32) -> [u8; 4] {
+        v.to_le_bytes()
+    }
+
+    fn strings() -> Vec<String> {
+        vec!["BSX".into(), "hello".into(), "INV".into()]
+    }
+
+    #[test]
+    fn bsx_flags_and_names() {
+        let mut raw = le(0).to_vec();
+        raw.extend(le(0b1_0011));
+        let (ni, p) = decode_extra_data(3, "BSXFlags", &raw, &strings()).unwrap();
+        assert_eq!(ni, 0);
+        assert_eq!(p, ExtraDataPayload::BsxFlags { flags: 0b1_0011 });
+        assert_eq!(bsx_flag_names(0b1_0011), ["Animated", "Havok", "Addon"]);
+    }
+
+    #[test]
+    fn string_boolean_integer_float() {
+        let mut raw = le(0).to_vec();
+        raw.extend(le(1));
+        let (_, p) = decode_extra_data(0, "NiStringExtraData", &raw, &strings()).unwrap();
+        assert_eq!(
+            p,
+            ExtraDataPayload::String {
+                string_index: 1,
+                value: "hello".into()
+            }
+        );
+        let mut raw = le(0).to_vec();
+        raw.push(1);
+        let (_, p) = decode_extra_data(0, "NiBooleanExtraData", &raw, &strings()).unwrap();
+        assert_eq!(p, ExtraDataPayload::Boolean { value: true });
+        let mut raw = le(0).to_vec();
+        raw.extend(le(7));
+        let (_, p) = decode_extra_data(0, "NiIntegerExtraData", &raw, &strings()).unwrap();
+        assert_eq!(p, ExtraDataPayload::Integer { value: 7 });
+        let mut raw = le(0).to_vec();
+        raw.extend(1.5f32.to_le_bytes());
+        let (_, p) = decode_extra_data(0, "NiFloatExtraData", &raw, &strings()).unwrap();
+        assert_eq!(p, ExtraDataPayload::Float { value: 1.5 });
+    }
+
+    #[test]
+    fn strings_extra_data_inline() {
+        let mut raw = le(0).to_vec();
+        raw.extend(le(2));
+        for s in ["ab", "cde"] {
+            raw.extend(le(s.len() as u32));
+            raw.extend(s.as_bytes());
+        }
+        let (_, p) = decode_extra_data(0, "NiStringsExtraData", &raw, &strings()).unwrap();
+        assert_eq!(
+            p,
+            ExtraDataPayload::Strings {
+                values: vec!["ab".into(), "cde".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn inv_marker_bound_and_graph() {
+        let mut raw = le(2).to_vec();
+        for v in [4712u16, 0, 959] {
+            raw.extend(v.to_le_bytes());
+        }
+        raw.extend(1.25f32.to_le_bytes());
+        let (_, p) = decode_extra_data(0, "BSInvMarker", &raw, &strings()).unwrap();
+        assert_eq!(
+            p,
+            ExtraDataPayload::InvMarker {
+                rotation: [4712, 0, 959],
+                zoom: 1.25
+            }
+        );
+        let mut raw = le(0).to_vec();
+        for v in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0] {
+            raw.extend(v.to_le_bytes());
+        }
+        let (_, p) = decode_extra_data(0, "BSBound", &raw, &strings()).unwrap();
+        assert_eq!(
+            p,
+            ExtraDataPayload::Bound {
+                center: [1.0, 2.0, 3.0],
+                half_extents: [4.0, 5.0, 6.0]
+            }
+        );
+        let mut raw = le(0).to_vec();
+        raw.extend(le(1));
+        raw.push(1);
+        let (_, p) = decode_extra_data(0, "BSBehaviorGraphExtraData", &raw, &strings()).unwrap();
+        assert_eq!(
+            p,
+            ExtraDataPayload::BehaviorGraph {
+                file_index: 1,
+                file: "hello".into(),
+                controls_base_skeleton: true
+            }
+        );
+    }
+
+    #[test]
+    fn furniture_marker_positions_and_entry_flags() {
+        let mut raw = le(0).to_vec();
+        raw.extend(le(2));
+        for (off, h, anim, entry) in [
+            ([1.0f32, 2.0, 3.0], 1.5f32, 1u16, 0b00101u16),
+            ([0.0, 0.0, 0.0], 0.0, 2, 0b10000),
+        ] {
+            for v in off {
+                raw.extend(v.to_le_bytes());
+            }
+            raw.extend(h.to_le_bytes());
+            raw.extend(anim.to_le_bytes());
+            raw.extend(entry.to_le_bytes());
+        }
+        let (_, p) = decode_extra_data(0, "BSFurnitureMarkerNode", &raw, &strings()).unwrap();
+        let ExtraDataPayload::FurnitureMarker { positions } = p else {
+            panic!("not a marker");
+        };
+        assert_eq!(positions.len(), 2);
+        assert_eq!(positions[0].offset, [1.0, 2.0, 3.0]);
+        assert_eq!(positions[0].heading, 1.5);
+        assert_eq!(animation_type_name(positions[0].animation_type), "Sit");
+        assert_eq!(
+            entry_point_names(positions[0].entry_points),
+            ["Front", "Right"]
+        );
+        assert_eq!(entry_point_names(positions[1].entry_points), ["Up"]);
+        assert_eq!(animation_type_name(9), "Unknown(9)");
+    }
+
+    #[test]
+    fn cloth_reports_length_only_and_unknown_is_not_fatal() {
+        let raw = vec![0u8; 37];
+        let (_, p) = decode_extra_data(0, "BSClothExtraData", &raw, &strings()).unwrap();
+        assert_eq!(p, ExtraDataPayload::Cloth { byte_len: 37 });
+        let mut raw = le(0).to_vec();
+        raw.extend([1, 2, 3]);
+        let (_, p) = decode_extra_data(0, "BSSomethingNewExtraData", &raw, &strings()).unwrap();
+        assert_eq!(p, ExtraDataPayload::Unknown { byte_len: 7 });
+    }
+
+    #[test]
+    fn truncated_and_count_bomb_fail_without_allocating() {
+        // A furniture marker claiming 4 billion positions with no bytes.
+        let mut raw = le(0).to_vec();
+        raw.extend(le(u32::MAX));
+        assert!(decode_extra_data(0, "BSFurnitureMarker", &raw, &strings()).is_err());
+        let mut raw = le(0).to_vec();
+        raw.extend(le(u32::MAX));
+        assert!(decode_extra_data(0, "NiStringsExtraData", &raw, &strings()).is_err());
+        assert!(decode_extra_data(0, "BSBound", &le(0), &strings()).is_err());
+    }
+
+    #[test]
+    fn object_links_read_extra_refs_collision_and_value_node() {
+        // NiNode-like body: name, 2 extra refs, controller, flags, T, R, S,
+        // collision ref, children, effects.
+        let mut raw = Vec::new();
+        raw.extend(le(0)); // name
+        raw.extend(le(2));
+        raw.extend(le(5));
+        raw.extend(le(6));
+        raw.extend((-1i32).to_le_bytes()); // controller
+        raw.extend([0u8; 4 + 12 + 36 + 4]);
+        raw.extend(le(9)); // collision ref
+        raw.extend(le(1));
+        raw.extend(le(3)); // one child
+        raw.extend(le(0)); // no effects
+        raw.extend(le(77));
+        raw.push(2);
+        let l = parse_object_links(1, "BSValueNode", &raw).unwrap();
+        assert_eq!(l.extra_data_refs, [5, 6]);
+        assert_eq!(l.controller_ref, -1);
+        assert_eq!(l.collision_ref, 9);
+        assert_eq!(
+            l.value_node,
+            Some(ValueNodeData {
+                value: 77,
+                flags: 2
+            })
+        );
+        let l = parse_object_links(1, "NiNode", &raw).unwrap();
+        assert_eq!(l.value_node, None);
+        // A count that cannot fit is an error, not an allocation.
+        let mut bomb = le(0).to_vec();
+        bomb.extend(le(u32::MAX));
+        assert!(parse_object_links(1, "NiNode", &bomb).is_err());
+    }
+}

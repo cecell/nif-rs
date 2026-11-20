@@ -9,8 +9,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nif_ffi::inspect::{
-    MAX_BLOCKS, MAX_STRINGS, WHAT_BOUNDS, WHAT_HEADER, WHAT_SKIN, WHAT_STRINGS, WHAT_TEXTURES,
-    code, inspect,
+    MAX_BLOCKS, MAX_STRINGS, WHAT_BOUNDS, WHAT_COLLISION, WHAT_EXTRA_DATA, WHAT_HEADER, WHAT_SKIN,
+    WHAT_STRINGS, WHAT_TEXTURES, code, inspect,
 };
 
 const CAP: usize = 64 * 1024 * 1024;
@@ -35,7 +35,13 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static A: Counting = Counting;
 
-const ALL: u32 = WHAT_HEADER | WHAT_BOUNDS | WHAT_TEXTURES | WHAT_STRINGS | WHAT_SKIN;
+const ALL: u32 = WHAT_HEADER
+    | WHAT_BOUNDS
+    | WHAT_TEXTURES
+    | WHAT_STRINGS
+    | WHAT_SKIN
+    | WHAT_EXTRA_DATA
+    | WHAT_COLLISION;
 
 struct Rng(u64);
 impl Rng {
@@ -71,6 +77,17 @@ fn corpus() -> Vec<(String, Vec<u8>)> {
         (
             "synthetic-le-skinned".to_string(),
             common::le_weighted_skin_mesh(),
+        ),
+        // Extra data of every decoded type + two collision objects, a
+        // constraint and an unknown Havok block: the count-bomb sweep below
+        // lands on every extra-data / Havok count in these.
+        (
+            "synthetic-extra-collision-se".to_string(),
+            common::extra::extra_collision_mesh(100),
+        ),
+        (
+            "synthetic-extra-collision-le".to_string(),
+            common::extra::extra_collision_mesh(83),
         ),
     ];
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -135,6 +152,110 @@ fn damaged_input_never_panics_or_allocates_hugely() {
         s.spawn(|| inspect(&at, ALL).unwrap());
     });
     assert_bounded("count bombs at / over the caps");
+
+    // 5. Structurally valid extra-data / collision bombs: counts that FIT the
+    //    buffer but ask for far more work or memory than the file is worth.
+    let mut bombs: Vec<(&str, Vec<u8>)> = Vec::new();
+    {
+        use common::extra;
+        let node = || {
+            extra::node_x(
+                "NiNode",
+                0,
+                [0.0; 3],
+                common::IDENT_ROT,
+                1.0,
+                &[],
+                &[],
+                -1,
+                None,
+            )
+        };
+        // (a) 100k node extra-data refs, all naming one string block.
+        let refs = vec![1i32; 100_000];
+        bombs.push((
+            "100k extra-data refs",
+            common::build(
+                100,
+                &["Root"],
+                &[
+                    extra::node_x(
+                        "NiNode",
+                        0,
+                        [0.0; 3],
+                        common::IDENT_ROT,
+                        1.0,
+                        &[],
+                        &refs,
+                        -1,
+                        None,
+                    ),
+                    extra::named("NiStringExtraData", 0, &extra::le(0)),
+                ],
+            ),
+        ));
+        // (b) a furniture marker claiming 1M positions with bytes for 10.
+        let mut t = extra::le(1_000_000).to_vec();
+        t.extend_from_slice(&[0u8; 200]);
+        bombs.push((
+            "furniture count",
+            common::build(
+                100,
+                &["Root"],
+                &[node(), extra::named("BSFurnitureMarkerNode", 0, &t)],
+            ),
+        ));
+        // (c) a list shape naming one sphere 100k times (visit budget), under
+        //     four collision objects (triangle cap).
+        let mut blocks = vec![
+            node(),
+            extra::sphere_shape(1, 1.0),
+            extra::list_shape(&vec![1; 100_000], 0),
+        ];
+        for _ in 0..4 {
+            let rb = blocks.len() as i32 + 1;
+            blocks.push(extra::collision_object("bhkCollisionObject", 0, rb));
+            blocks.push(extra::rigid_body("bhkRigidBody", 2, 1, [0.0; 3], &[]));
+        }
+        bombs.push(("list of 100k refs", common::build(100, &["Root"], &blocks)));
+        // (d) a convex shape with 100k vertices (hull limit), a rigid body with
+        //     100k constraints, a list that contains itself.
+        let mut cv = Vec::new();
+        cv.extend_from_slice(&extra::le(0));
+        cv.extend_from_slice(&0f32.to_le_bytes());
+        cv.extend_from_slice(&[0u8; 24]);
+        cv.extend_from_slice(&extra::le(100_000));
+        cv.extend_from_slice(&vec![0u8; 100_000 * 16]);
+        cv.extend_from_slice(&extra::le(0));
+        let cycle = extra::list_shape(&[6, 6, 6], 0);
+        bombs.push((
+            "100k hull vertices and a self-referencing list",
+            common::build(
+                100,
+                &["Root"],
+                &[
+                    node(),
+                    extra::collision_object("bhkCollisionObject", 0, 2),
+                    extra::rigid_body("bhkRigidBody", 3, 1, [0.0; 3], &vec![5; 100_000]),
+                    extra::extra("bhkConvexVerticesShape", cv),
+                    extra::collision_object("bhkCollisionObject", 0, 5),
+                    extra::rigid_body("bhkRigidBody", 6, 1, [0.0; 3], &[]),
+                    cycle,
+                ],
+            ),
+        ));
+    }
+    for (name, bytes) in &bombs {
+        let t0 = std::time::Instant::now();
+        let r = inspect(bytes, ALL);
+        assert!(r.is_ok(), "{name}: {:?}", r.err());
+        assert!(
+            t0.elapsed().as_secs() < 20,
+            "{name}: took {:?}",
+            t0.elapsed()
+        );
+        assert_bounded(name);
+    }
 
     // Proof the measurement is real and the caps are load-bearing (done last
     // so it cannot pollute the numbers above): parsing the over-cap bomb with

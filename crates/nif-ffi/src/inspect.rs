@@ -1,6 +1,12 @@
 //! `nif_inspect` core: bytes in, `serde_json::Value` out. No FFI in here, so it
 //! is directly testable and fuzzable. See `README.md` for the JSON schema.
 
+use nif_header::collision::{
+    RigidBody, ShapeNode, layer_name, motion_type_name, quality_type_name,
+};
+use nif_header::extra_data::{
+    ExtraDataPayload, FurniturePosition, animation_type_name, bsx_flag_names, entry_point_names,
+};
 use nif_header::{
     BS_VERSION_SKYRIM_LE, BS_VERSION_SKYRIM_SE, NifBlock, NifError, NifExtras, NifFile,
     NifShapeBlock, NifSkinInstanceBlock, SkinTransform, format_version, is_hidden_flag,
@@ -18,13 +24,18 @@ pub const WHAT_TEXTURES: u32 = 1 << 2;
 pub const WHAT_STRINGS: u32 = 1 << 3;
 /// Section: skin bones and body-part partitions.
 pub const WHAT_SKIN: u32 = 1 << 4;
-/// Reserved for Batch B (extra data / markers). Rejected for now.
+/// Section: extra-data blocks, addon nodes, furniture markers.
 pub const WHAT_EXTRA_DATA: u32 = 1 << 5;
-/// Reserved for Batch B (collision bounds). Rejected for now.
+/// Section: Havok collision objects, shape trees, bounds, constraints.
 pub const WHAT_COLLISION: u32 = 1 << 6;
 
-const IMPLEMENTED: u32 = WHAT_HEADER | WHAT_BOUNDS | WHAT_TEXTURES | WHAT_STRINGS | WHAT_SKIN;
-const RESERVED: u32 = WHAT_EXTRA_DATA | WHAT_COLLISION;
+const IMPLEMENTED: u32 = WHAT_HEADER
+    | WHAT_BOUNDS
+    | WHAT_TEXTURES
+    | WHAT_STRINGS
+    | WHAT_SKIN
+    | WHAT_EXTRA_DATA
+    | WHAT_COLLISION;
 
 /// Largest input accepted (counts are checked against the buffer anyway).
 pub const MAX_INPUT_LEN: usize = 1 << 30;
@@ -111,22 +122,10 @@ pub fn inspect(buf: &[u8], what: u32) -> Result<Value, InspectError> {
             "no sections requested (what_flags == 0)",
         ));
     }
-    if what & !(IMPLEMENTED | RESERVED) != 0 {
+    if what & !IMPLEMENTED != 0 {
         return Err(err(
             code::UNSUPPORTED_FLAGS,
-            format!(
-                "unknown what_flags bits {:#x}",
-                what & !(IMPLEMENTED | RESERVED)
-            ),
-        ));
-    }
-    if what & RESERVED != 0 {
-        return Err(err(
-            code::UNSUPPORTED_FLAGS,
-            format!(
-                "what_flags bits {:#x} are reserved and not implemented in this version",
-                what & RESERVED
-            ),
+            format!("unknown what_flags bits {:#x}", what & !IMPLEMENTED),
         ));
     }
 
@@ -192,6 +191,12 @@ pub fn inspect(buf: &[u8], what: u32) -> Result<Value, InspectError> {
     }
     if what & WHAT_SKIN != 0 {
         out.insert("skin".into(), skin_section(&nif, &extras));
+    }
+    if what & WHAT_EXTRA_DATA != 0 {
+        out.insert("extra_data".into(), extra_data_section(&nif));
+    }
+    if what & WHAT_COLLISION != 0 {
+        out.insert("collision".into(), collision_section(&nif));
     }
     Ok(Value::Object(out))
 }
@@ -551,14 +556,20 @@ fn aabb_of(pts: impl IntoIterator<Item = [f32; 3]>) -> Option<Aabb> {
     Some(bb)
 }
 
-fn bounds_section(nif: &NifFile, extras: &NifExtras) -> Value {
-    let root = if matches!(nif.block(0), Some(NifBlock::Node(_))) {
+/// The scene root the BOUNDS / COLLISION sections measure from: block 0 if it
+/// is a node, else the first node.
+fn root_block(nif: &NifFile) -> Option<usize> {
+    if matches!(nif.block(0), Some(NifBlock::Node(_))) {
         Some(0)
     } else {
         nif.blocks
             .iter()
             .position(|b| matches!(b, NifBlock::Node(_)))
-    };
+    }
+}
+
+fn bounds_section(nif: &NifFile, extras: &NifExtras) -> Value {
+    let root = root_block(nif);
     let n = nif.blocks.len();
     let mut walk = Walk {
         nif,
@@ -779,6 +790,40 @@ fn strings_section(nif: &NifFile, extras: &NifExtras) -> Value {
             _ => {}
         }
     }
+    // Strings inside extra data: each block's name, plus string payloads.
+    for b in &nif.extra_data().blocks {
+        let mut push = |field: &str, index: Option<i32>, value: &str| {
+            blocks.push((
+                b.block,
+                json!({ "block": b.block, "block_type": b.block_type, "field": field,
+                        "string_index": index, "value": value }),
+            ));
+        };
+        if b.name_index >= 0
+            && let Some(v) = resolve(b.name_index)
+        {
+            push("name", Some(b.name_index), v);
+        }
+        match &b.payload {
+            ExtraDataPayload::String {
+                string_index,
+                value,
+            } if *string_index >= 0 && resolve(*string_index).is_some() => {
+                push("string_data", Some(*string_index), value);
+            }
+            ExtraDataPayload::BehaviorGraph {
+                file_index, file, ..
+            } if *file_index >= 0 && resolve(*file_index).is_some() => {
+                push("behavior_graph_file", Some(*file_index), file);
+            }
+            ExtraDataPayload::Strings { values } => {
+                for (k, v) in values.iter().enumerate() {
+                    push(&format!("strings[{k}]"), None, v);
+                }
+            }
+            _ => {}
+        }
+    }
     blocks.sort_by_key(|(i, _)| *i); // stable: keeps field order within a block
     json!({
         "header": header,
@@ -827,4 +872,260 @@ fn skin_section(nif: &NifFile, extras: &NifExtras) -> Value {
         }));
     }
     Value::Array(out)
+}
+
+// ---------------------------------------------------------------- extra data
+
+fn payload_json(p: &ExtraDataPayload) -> Value {
+    match p {
+        ExtraDataPayload::BsxFlags { flags } => json!({
+            "kind": "bsx_flags", "flags": flags, "flag_names": bsx_flag_names(*flags),
+        }),
+        ExtraDataPayload::Integer { value } => json!({ "kind": "integer", "value": value }),
+        ExtraDataPayload::Boolean { value } => json!({ "kind": "boolean", "value": value }),
+        ExtraDataPayload::Float { value } => json!({ "kind": "float", "value": jf(*value) }),
+        ExtraDataPayload::String {
+            string_index,
+            value,
+        } => json!({ "kind": "string", "string_index": string_index, "value": value }),
+        ExtraDataPayload::Strings { values } => json!({ "kind": "strings", "values": values }),
+        ExtraDataPayload::InvMarker { rotation, zoom } => json!({
+            "kind": "inv_marker", "rotation": rotation, "zoom": jf(*zoom),
+        }),
+        ExtraDataPayload::Bound {
+            center,
+            half_extents,
+        } => json!({
+            "kind": "bound", "center": jvec3(*center), "half_extents": jvec3(*half_extents),
+        }),
+        ExtraDataPayload::FurnitureMarker { positions } => json!({
+            "kind": "furniture_marker",
+            "positions": positions.iter().map(furniture_position_json).collect::<Vec<_>>(),
+        }),
+        ExtraDataPayload::BehaviorGraph {
+            file_index,
+            file,
+            controls_base_skeleton,
+        } => json!({
+            "kind": "behavior_graph", "file": file, "file_index": file_index,
+            "controls_base_skeleton": controls_base_skeleton,
+        }),
+        ExtraDataPayload::Cloth { byte_len } => json!({ "kind": "cloth", "byte_len": byte_len }),
+        ExtraDataPayload::Unknown { byte_len } => {
+            json!({ "kind": "unknown", "byte_len": byte_len })
+        }
+    }
+}
+
+fn furniture_position_json(p: &FurniturePosition) -> Value {
+    json!({
+        "position": jvec3(p.offset),
+        "heading": jf(p.heading),
+        "animation_type": p.animation_type,
+        "animation_type_name": animation_type_name(p.animation_type),
+        "entry_points": p.entry_points,
+        "entry_point_names": entry_point_names(p.entry_points),
+    })
+}
+
+fn extra_data_section(nif: &NifFile) -> Value {
+    let info = nif.extra_data();
+    let blocks: Vec<Value> = info
+        .blocks
+        .iter()
+        .map(|b| {
+            json!({
+                "block": b.block,
+                "type": b.block_type,
+                "name": b.name,
+                "name_index": if b.name_index >= 0 { json!(b.name_index) } else { Value::Null },
+                "owners": b.owners,
+                "payload": payload_json(&b.payload),
+                "error": b.error,
+            })
+        })
+        .collect();
+    // Which object owns which extra data, from the object's side.
+    let objects: Vec<Value> = nif
+        .object_links
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let l = l.as_ref()?;
+            if l.extra_data_refs.is_empty() {
+                return None;
+            }
+            let name = match nif.block(i) {
+                Some(NifBlock::Node(n)) => n.name.clone(),
+                Some(NifBlock::Shape(s)) => s.name.clone(),
+                _ => String::new(),
+            };
+            Some(json!({
+                "block": i,
+                "name": name,
+                "type": type_name(nif, i),
+                "extra_data_refs": l.extra_data_refs,
+            }))
+        })
+        .collect();
+    let addon: Vec<Value> = info
+        .addon_nodes
+        .iter()
+        .map(|a| {
+            json!({ "block": a.block, "name": a.name, "type": a.block_type,
+                    "value": a.value, "flags": a.flags })
+        })
+        .collect();
+    let furniture: Vec<Value> = info
+        .furniture_markers
+        .iter()
+        .map(|m| {
+            let mut v = furniture_position_json(&m.position);
+            if let Value::Object(o) = &mut v {
+                o.insert("block".into(), json!(m.block));
+                o.insert("index".into(), json!(m.index));
+            }
+            v
+        })
+        .collect();
+    json!({
+        "blocks": blocks,
+        "objects": objects,
+        "addon_nodes": addon,
+        "furniture_markers": furniture,
+    })
+}
+
+// ----------------------------------------------------------------- collision
+
+/// AABB of the finite points only (collision geometry of a damaged file may
+/// carry NaN; it is dropped rather than poisoning the box).
+fn aabb_finite(pts: impl IntoIterator<Item = [f32; 3]>) -> Aabb {
+    let mut bb = Aabb::empty();
+    for p in pts {
+        if p.iter().all(|c| c.is_finite()) {
+            bb.add(p);
+        }
+    }
+    bb
+}
+
+fn shape_tree_json(n: &ShapeNode) -> Value {
+    json!({
+        "block": n.block,
+        "type": n.kind,
+        "decoded": n.decoded,
+        "material": n.material,
+        "triangle_count": n.tri_count,
+        "note": n.note,
+        "children": n.children.iter().map(shape_tree_json).collect::<Vec<_>>(),
+    })
+}
+
+fn body_json(b: &RigidBody) -> Value {
+    let d = b.dynamics.as_ref();
+    json!({
+        "block": b.block,
+        "type": b.kind,
+        "layer": b.layer,
+        "layer_name": layer_name(b.layer),
+        "filter_flags": b.filter_flags,
+        "biped_part": b.filter_flags & 0x1F,
+        "mopp_scaled": b.filter_flags & 0x20 != 0,
+        "no_collision": b.filter_flags & 0x40 != 0,
+        "linked_group": b.filter_flags & 0x80 != 0,
+        "group": b.group,
+        "translation_m": jvec3(b.translation_m),
+        "rotation_xyzw": b.rotation_xyzw.iter().map(|&c| jf(c)).collect::<Vec<_>>(),
+        "applies_transform": b.applies_transform(),
+        "motion_type": d.map(|d| d.motion_system),
+        "motion_type_name": d.map(|d| motion_type_name(d.motion_system)),
+        "quality": d.map(|d| d.quality_type),
+        "quality_name": d.map(|d| quality_type_name(d.quality_type)),
+        "mass": d.map(|d| jf(d.mass)),
+        "friction": d.map(|d| jf(d.friction)),
+        "restitution": d.map(|d| jf(d.restitution)),
+        "linear_damping": d.map(|d| jf(d.linear_damping)),
+        "angular_damping": d.map(|d| jf(d.angular_damping)),
+        "constraint_refs": d.map(|d| d.constraints.clone()),
+        "body_flags": d.map(|d| d.body_flags),
+    })
+}
+
+fn collision_section(nif: &NifFile) -> Value {
+    let col = nif.collision();
+    let root_xf = match root_block(nif).and_then(|r| nif.block(r)) {
+        Some(NifBlock::Node(n)) => Xf::from_parts(n.rotation, n.translation, n.scale),
+        _ => IDENT,
+    };
+    let (mut all, mut all_root, mut solid) = (Aabb::empty(), Aabb::empty(), Aabb::empty());
+    let mut objects = Vec::new();
+    for o in &col.objects {
+        let pts = || o.tris.iter().flatten().copied();
+        let bb = aabb_finite(pts());
+        let bb_root = aabb_finite(pts().map(|p| root_xf.apply(p)));
+        all.merge(&bb);
+        all_root.merge(&bb_root);
+        if o.is_solid() {
+            solid.merge(&bb);
+        }
+        // Distinct Havok materials with their triangle counts.
+        let mut mats: std::collections::BTreeMap<Option<u32>, usize> = Default::default();
+        for m in &o.tri_materials {
+            *mats.entry(*m).or_default() += 1;
+        }
+        let materials: Vec<Value> = mats
+            .iter()
+            .map(|(m, n)| {
+                json!({ "material": m, "material_hex": m.map(|m| format!("{m:#010x}")),
+                        "triangles": n })
+            })
+            .collect();
+        let owner_name = match o.owner.and_then(|i| nif.block(i)) {
+            Some(NifBlock::Node(n)) => json!(n.name),
+            Some(NifBlock::Shape(s)) => json!(s.name),
+            _ => Value::Null,
+        };
+        objects.push(json!({
+            "block": o.block,
+            "type": o.kind,
+            "owner_block": o.owner,
+            "owner_name": owner_name,
+            "target_block": o.target,
+            "target_name": o.target_name,
+            "owner_matches_target": o.owner_matches_target,
+            "body": o.body.as_ref().map(body_json),
+            "solid": o.is_solid(),
+            "shape_tree": o.shape_tree.as_ref().map(shape_tree_json),
+            "triangle_count": o.tris.len(),
+            "aabb": bb.to_json(),
+            "aabb_root_transform_applied": bb_root.to_json(),
+            "materials": materials,
+            "bad_index_triangles": o.bad_index_tris,
+            "unsupported": o.unsupported,
+        }));
+    }
+    let constraints: Vec<Value> = col
+        .constraints
+        .iter()
+        .map(|c| {
+            json!({ "block": c.block, "type": c.kind, "entity_a": c.entity_a,
+                    "entity_b": c.entity_b, "priority": c.priority,
+                    "wrapped_type": c.wrapped_type, "error": c.error })
+        })
+        .collect();
+    let unknown: Vec<Value> = col
+        .unknown_blocks
+        .iter()
+        .map(|(b, t)| json!({ "block": b, "type": t }))
+        .collect();
+    json!({
+        "aabb": all.to_json(),
+        "aabb_root_transform_applied": all_root.to_json(),
+        "aabb_solid_only": solid.to_json(),
+        "triangle_count": col.tri_count(),
+        "objects": objects,
+        "constraints": constraints,
+        "unknown_blocks": unknown,
+    })
 }

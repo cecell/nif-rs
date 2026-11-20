@@ -32,11 +32,15 @@ use std::fs::File;
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 
+mod blockread;
 mod blocks;
+pub mod collision;
 mod compat;
 mod error;
+pub mod extra_data;
 mod parser;
 
+pub use blockread::BlockDecodeError;
 #[allow(deprecated)]
 pub use blocks::SHADER_TYPE_HAIR_TINT;
 pub use blocks::{
@@ -44,11 +48,13 @@ pub use blocks::{
     NifSkinInstanceBlock, NifSkinPartitionBlock, NifTextureSetBlock, Rgba, SHADER_TYPE_FACE_TINT,
     SHADER_TYPE_TRAILING_TINT, SkinTransform, Vec3, is_hidden_flag,
 };
+pub use collision::{Aabb, HAVOK_TO_UNITS, Tri};
 pub use compat::{
     BS_VERSION_SKYRIM_LE, BS_VERSION_SKYRIM_SE, LE_ONLY_BLOCK_TYPES, NifCompat, NifEngine,
     SSE_ONLY_BLOCK_TYPES, check_compat, format_version,
 };
 pub use error::{NifError, Result};
+pub use extra_data::ObjectLinks;
 pub use parser::decode_nif_string;
 
 use parser::{
@@ -249,6 +255,10 @@ pub struct NifFile {
     pub block_type_indices: Vec<u16>,
     /// Per-block body size in bytes (straight from the NIF header).
     pub block_sizes: Vec<u32>,
+    /// Per-block `NiObjectNET` extra-data refs and `NiAVObject` collision ref
+    /// (plus the `BSValueNode` payload) for node / shape blocks; `None` for
+    /// every other block. Parallel to [`NifFile::blocks`].
+    pub object_links: Vec<Option<ObjectLinks>>,
 }
 
 impl NifFile {
@@ -524,6 +534,20 @@ impl NifFile {
             blocks.push(block);
         }
 
+        let object_links: Vec<Option<ObjectLinks>> = bodies
+            .iter()
+            .enumerate()
+            .map(|(i, body)| {
+                let type_name = header
+                    .block_types
+                    .get(header.block_type_indices[i] as usize)?;
+                if parser::has_net_name(type_name) {
+                    extra_data::parse_object_links(i, type_name, body).ok()
+                } else {
+                    None
+                }
+            })
+            .collect();
         let mut nif = NifFile {
             filepath: PathBuf::new(),
             version: header.version,
@@ -534,6 +558,7 @@ impl NifFile {
             block_types: header.block_types,
             block_type_indices: header.block_type_indices,
             block_sizes: header.block_sizes,
+            object_links,
         };
         nif.resolve_tri_shape_data();
         nif.resolve_skinned_shapes();

@@ -3,6 +3,7 @@
 
 mod common;
 
+use common::extra::{self, U};
 use common::*;
 use nif_ffi::inspect::{
     WHAT_BOUNDS, WHAT_COLLISION, WHAT_EXTRA_DATA, WHAT_HEADER, WHAT_SKIN, WHAT_STRINGS,
@@ -10,7 +11,13 @@ use nif_ffi::inspect::{
 };
 use serde_json::Value;
 
-const ALL: u32 = WHAT_HEADER | WHAT_BOUNDS | WHAT_TEXTURES | WHAT_STRINGS | WHAT_SKIN;
+const ALL: u32 = WHAT_HEADER
+    | WHAT_BOUNDS
+    | WHAT_TEXTURES
+    | WHAT_STRINGS
+    | WHAT_SKIN
+    | WHAT_EXTRA_DATA
+    | WHAT_COLLISION;
 
 fn f32s(v: &Value) -> Vec<f32> {
     v.as_array()
@@ -302,7 +309,15 @@ fn skin_section_has_bones_and_body_parts() {
 #[test]
 fn all_sections_together() {
     let v = inspect(&standard_mesh(100), ALL).unwrap();
-    for k in ["header", "bounds", "textures", "strings", "skin"] {
+    for k in [
+        "header",
+        "bounds",
+        "textures",
+        "strings",
+        "skin",
+        "extra_data",
+        "collision",
+    ] {
         assert!(v.get(k).is_some(), "missing {k}");
     }
 }
@@ -331,12 +346,15 @@ fn bad_input_is_an_error_not_a_panic() {
         inspect(&good, 0x8000).unwrap_err().code,
         code::UNSUPPORTED_FLAGS
     );
+    // The two Batch B bits are real sections now, even on a mesh without any.
     for bit in [WHAT_EXTRA_DATA, WHAT_COLLISION] {
-        assert_eq!(
-            inspect(&good, bit).unwrap_err().code,
-            code::UNSUPPORTED_FLAGS
-        );
+        let v = inspect(&good, bit).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 1);
     }
+    assert_eq!(
+        inspect(&good, WHAT_HEADER | 0x80).unwrap_err().code,
+        code::UNSUPPORTED_FLAGS
+    );
     assert_eq!(
         inspect(&good[..good.len() - 5], ALL).unwrap_err().code,
         code::PARSE
@@ -427,12 +445,7 @@ mod ffi {
             (std::ptr::null(), 10, WHAT_HEADER, code::INVALID_ARG),
             (nif.as_ptr(), nif.len(), 0, code::INVALID_ARG),
             (nif.as_ptr(), 20, WHAT_HEADER, code::PARSE),
-            (
-                nif.as_ptr(),
-                nif.len(),
-                WHAT_COLLISION,
-                code::UNSUPPORTED_FLAGS,
-            ),
+            (nif.as_ptr(), nif.len(), 0x8000, code::UNSUPPORTED_FLAGS),
         ];
         for (buf, len, what, want) in cases {
             let mut out = 0x10 as *mut c_char; // stale garbage
@@ -638,7 +651,15 @@ fn json_keys(v: &Value, out: &mut std::collections::BTreeSet<String>) {
 }
 
 fn keys_check(readme: &str, outputs: &[Value]) -> Result<(), String> {
-    for section in ["header", "bounds", "textures", "strings", "skin"] {
+    for section in [
+        "header",
+        "bounds",
+        "textures",
+        "strings",
+        "skin",
+        "extra_data",
+        "collision",
+    ] {
         let documented = readme_keys(readme, section);
         let mut actual = std::collections::BTreeSet::new();
         for o in outputs {
@@ -668,6 +689,8 @@ fn schema_outputs() -> Vec<Value> {
     vec![
         inspect(&standard_mesh(100), ALL).unwrap(),
         inspect(&skipped, ALL).unwrap(),
+        inspect(&extra::extra_collision_mesh(100), ALL).unwrap(),
+        inspect(&le_collision_mesh(), ALL).unwrap(),
     ]
 }
 
@@ -688,6 +711,386 @@ fn readme_schema_check_fires_on_a_missing_key() {
     assert!(
         e.contains("vertex_cnt") && e.contains("vertex_count"),
         "{e}"
+    );
+}
+
+// ----------------------------------------------------- EXTRA_DATA / COLLISION
+
+fn block_of(v: &Value, idx: u64) -> &Value {
+    v["extra_data"]["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["block"] == idx)
+        .unwrap_or_else(|| panic!("no extra-data block {idx}"))
+}
+
+#[test]
+fn extra_data_section_decodes_every_payload_type() {
+    for bs in [100, 83] {
+        let v = inspect(&extra::extra_collision_mesh(bs), WHAT_EXTRA_DATA).unwrap();
+        let e = &v["extra_data"];
+        let blocks = e["blocks"].as_array().unwrap();
+        // 12 extra-data blocks (3..=14), nothing else.
+        assert_eq!(blocks.len(), 12, "{blocks:?}");
+        for b in blocks {
+            assert_eq!(b["owners"], serde_json::json!([0]), "owner of {b}");
+            assert!(b["error"].is_null(), "{b}");
+        }
+        let bsx = block_of(&v, 3);
+        assert_eq!(bsx["type"], "BSXFlags");
+        assert_eq!(bsx["name"], "BSX");
+        assert_eq!(bsx["payload"]["flags"], 0b1_0011);
+        assert_eq!(
+            bsx["payload"]["flag_names"],
+            serde_json::json!(["Animated", "Havok", "Addon"])
+        );
+        assert_eq!(block_of(&v, 4)["payload"]["value"], "hello");
+        assert_eq!(block_of(&v, 4)["payload"]["string_index"], 2);
+        let inv = &block_of(&v, 5)["payload"];
+        assert_eq!(inv["rotation"], serde_json::json!([4712, 0, 959]));
+        assert_eq!(inv["zoom"], 1.25);
+        let bg = &block_of(&v, 6)["payload"];
+        assert_eq!(bg["file"], "graph.hkx");
+        assert_eq!(bg["controls_base_skeleton"], true);
+        let fm = &block_of(&v, 7)["payload"];
+        assert_eq!(fm["kind"], "furniture_marker");
+        assert_eq!(fm["positions"].as_array().unwrap().len(), 2);
+        let bound = &block_of(&v, 8)["payload"];
+        assert_eq!(f32s(&bound["center"]), [1.0, 2.0, 3.0]);
+        assert_eq!(f32s(&bound["half_extents"]), [4.0, 5.0, 6.0]);
+        assert_eq!(block_of(&v, 9)["payload"]["value"], 2.5);
+        assert_eq!(
+            block_of(&v, 10)["payload"]["values"],
+            serde_json::json!(["ab", "cde"])
+        );
+        assert_eq!(block_of(&v, 11)["payload"]["kind"], "cloth");
+        assert_eq!(block_of(&v, 11)["payload"]["byte_len"], 10);
+        assert_eq!(block_of(&v, 12)["payload"]["value"], true);
+        assert_eq!(block_of(&v, 13)["payload"]["value"], 42);
+        // A type nobody decodes is reported, with its size, not dropped.
+        let mystery = block_of(&v, 14);
+        assert_eq!(mystery["type"], "BSMysteryExtraData");
+        assert_eq!(mystery["payload"]["kind"], "unknown");
+        assert_eq!(mystery["name"], "Mystery");
+
+        // Owner side: Root names all twelve.
+        let objects = e["objects"].as_array().unwrap();
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0]["block"], 0);
+        assert_eq!(objects[0]["extra_data_refs"].as_array().unwrap().len(), 12);
+
+        // Addon node: the BSValueNode.
+        let addon = e["addon_nodes"].as_array().unwrap();
+        assert_eq!(addon.len(), 1);
+        assert_eq!(addon[0]["block"], 1);
+        assert_eq!(addon[0]["name"], "Addon");
+        assert_eq!(addon[0]["type"], "BSValueNode");
+        assert_eq!(addon[0]["value"], 77);
+        assert_eq!(addon[0]["flags"], 2);
+
+        // Furniture markers: flattened with named entry flags.
+        let m = e["furniture_markers"].as_array().unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(
+            (m[0]["block"].as_u64(), m[0]["index"].as_u64()),
+            (Some(7), Some(0))
+        );
+        assert_eq!(f32s(&m[0]["position"]), [1.0, 2.0, 3.0]);
+        assert_eq!(m[0]["heading"], 1.5);
+        assert_eq!(m[0]["animation_type_name"], "Sit");
+        assert_eq!(
+            m[0]["entry_point_names"],
+            serde_json::json!(["Front", "Right"])
+        );
+        assert_eq!(m[1]["animation_type_name"], "Sleep");
+        assert_eq!(m[1]["entry_point_names"], serde_json::json!(["Up"]));
+    }
+}
+
+#[test]
+fn strings_section_lists_extra_data_strings_with_block_and_field() {
+    let v = inspect(&extra::extra_collision_mesh(100), WHAT_STRINGS).unwrap();
+    let blocks = v["strings"]["blocks"].as_array().unwrap();
+    let find = |block: u64, field: &str| {
+        blocks
+            .iter()
+            .find(|s| s["block"] == block && s["field"] == field)
+            .unwrap_or_else(|| panic!("no {field} string in block {block}"))
+    };
+    assert_eq!(find(3, "name")["value"], "BSX");
+    assert_eq!(find(3, "name")["string_index"], 1);
+    assert_eq!(find(3, "name")["block_type"], "BSXFlags");
+    assert_eq!(find(4, "string_data")["value"], "hello");
+    assert_eq!(find(6, "behavior_graph_file")["value"], "graph.hkx");
+    assert_eq!(find(10, "strings[0]")["value"], "ab");
+    assert_eq!(find(10, "strings[1]")["value"], "cde");
+    assert!(find(10, "strings[1]")["string_index"].is_null());
+    // The BSValueNode's own name is a node name.
+    assert_eq!(find(1, "name")["value"], "Addon");
+}
+
+fn object_of(v: &Value, block: u64) -> &Value {
+    v["collision"]["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["block"] == block)
+        .unwrap_or_else(|| panic!("no collision object {block}"))
+}
+
+#[test]
+fn collision_section_places_by_owner_and_reports_the_body() {
+    let v = inspect(&extra::extra_collision_mesh(100), WHAT_COLLISION).unwrap();
+    let c = &v["collision"];
+    assert_eq!(c["objects"].as_array().unwrap().len(), 2);
+
+    // Object 17: owned by node 2 (t(0,10,0), Rz90, s2) and pointed at it.
+    let o = object_of(&v, 17);
+    assert_eq!(o["owner_block"], 2);
+    assert_eq!(o["owner_name"], "Body");
+    assert_eq!(o["target_block"], 2);
+    assert_eq!(o["owner_matches_target"], true);
+    assert_eq!(o["triangle_count"], 12);
+    assert_eq!(o["solid"], true);
+    // box half (0.5, 1, 1.5) m, body T translation (0,0,1) m; node maps
+    // (x, y, z) -> (-2y, 2x + 10, 2z).
+    let (lo, hi) = (f32s(&o["aabb"]["min"]), f32s(&o["aabb"]["max"]));
+    let want_lo = [-2.0 * U, 10.0 - U, -U];
+    let want_hi = [2.0 * U, 10.0 + U, 5.0 * U];
+    for a in 0..3 {
+        assert!(
+            (lo[a] - want_lo[a]).abs() < 1e-2,
+            "min {a}: {lo:?} vs {want_lo:?}"
+        );
+        assert!(
+            (hi[a] - want_hi[a]).abs() < 1e-2,
+            "max {a}: {hi:?} vs {want_hi:?}"
+        );
+    }
+    // The root's own transform (+100 in x) is excluded, then applied.
+    let rlo = f32s(&o["aabb_root_transform_applied"]["min"]);
+    assert!((rlo[0] - (want_lo[0] + 100.0)).abs() < 1e-2);
+
+    let b = &o["body"];
+    assert_eq!(b["type"], "bhkRigidBodyT");
+    assert_eq!(b["layer"], 1);
+    assert_eq!(b["layer_name"], "STATIC");
+    assert_eq!(b["filter_flags"], 0x21);
+    assert_eq!(b["biped_part"], 1);
+    assert_eq!(b["mopp_scaled"], true);
+    assert_eq!(b["group"], 5);
+    assert_eq!(b["mass"], 12.5);
+    assert_eq!(b["friction"], 0.5);
+    assert_eq!(
+        b["restitution"].as_f64().map(|x| (x * 10.0).round()),
+        Some(4.0)
+    );
+    assert_eq!(b["motion_type_name"], "FIXED");
+    assert_eq!(b["quality_name"], "FIXED");
+    assert_eq!(b["constraint_refs"], serde_json::json!([18]));
+    assert_eq!(b["applies_transform"], true);
+
+    // Shape tree + materials.
+    let t = &o["shape_tree"];
+    assert_eq!(t["type"], "bhkBoxShape");
+    assert_eq!(t["material"], 0x1234);
+    assert_eq!(t["triangle_count"], 12);
+    assert_eq!(
+        o["materials"],
+        serde_json::json!([{ "material": 0x1234, "material_hex": "0x00001234", "triangles": 12 }])
+    );
+
+    // Object 21: its target pointer names the scene root, but node 1 holds
+    // the ref, so node 1 (t(0,0,50)) places it. The plain bhkRigidBody ignores
+    // its own translation.
+    let o = object_of(&v, 21);
+    assert_eq!(o["owner_block"], 1);
+    assert_eq!(o["target_block"], 0);
+    assert_eq!(o["owner_matches_target"], false);
+    assert_eq!(o["solid"], false); // layer 4 (CLUTTER)
+    let (lo, hi) = (f32s(&o["aabb"]["min"]), f32s(&o["aabb"]["max"]));
+    let mid_z = (lo[2] + hi[2]) * 0.5;
+    assert!((mid_z - 50.0).abs() < 1e-2, "centred on the owner: {mid_z}");
+
+    // Whole-file boxes: all objects, and only the solid one.
+    assert!(!c["aabb"].is_null());
+    assert_eq!(c["aabb_solid_only"], object_of(&v, 17)["aabb"]);
+}
+
+#[test]
+fn collision_reports_constraints_and_unknown_blocks_without_failing() {
+    let v = inspect(&extra::extra_collision_mesh(100), WHAT_COLLISION).unwrap();
+    let c = &v["collision"];
+    let cons = c["constraints"].as_array().unwrap();
+    assert_eq!(cons.len(), 2);
+    assert_eq!(cons[0]["type"], "bhkRagdollConstraint");
+    assert_eq!(
+        (cons[0]["entity_a"].as_i64(), cons[0]["entity_b"].as_i64()),
+        (Some(16), Some(16))
+    );
+    assert_eq!(cons[1]["type"], "bhkMalleableConstraint");
+    assert_eq!(cons[1]["wrapped_type"], 7);
+    assert_eq!(cons[1]["entity_b"], 22);
+    assert!(cons[1]["error"].is_null());
+    assert_eq!(
+        c["unknown_blocks"],
+        serde_json::json!([{ "block": 20, "type": "bhkSimpleShapePhantom" }])
+    );
+
+    // An object whose shape type nobody decodes keeps its type name.
+    let blocks = vec![
+        node(0, 0, [0.0; 3], IDENT_ROT, 1.0, &[]),
+        extra::collision_object("bhkCollisionObject", 0, 2),
+        extra::rigid_body("bhkRigidBody", 3, 1, [0.0; 3], &[]),
+        extra::extra("bhkFutureShape", vec![0u8; 20]),
+    ];
+    let nif = build(100, &["Root"], &blocks);
+    let v = inspect(&nif, WHAT_COLLISION).unwrap();
+    let o = object_of(&v, 1);
+    assert_eq!(o["triangle_count"], 0);
+    assert_eq!(o["shape_tree"]["type"], "bhkFutureShape");
+    assert_eq!(o["shape_tree"]["decoded"], false);
+    assert!(
+        o["unsupported"][0]
+            .as_str()
+            .unwrap()
+            .contains("bhkFutureShape")
+    );
+    // No triangles: the file-level boxes are null, not an error.
+    assert!(v["collision"]["aabb"].is_null());
+}
+
+/// 83 / LE strips shapes (no real file was available: nif.xml layouts only).
+fn le_collision_mesh() -> Vec<u8> {
+    let square = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0],
+    ];
+    let tri6 = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ];
+    let blocks = vec![
+        extra::node_x(
+            "NiNode",
+            0,
+            [0.0; 3],
+            IDENT_ROT,
+            1.0,
+            &[1, 2],
+            &[],
+            -1,
+            None,
+        ),
+        extra::node_x("NiNode", 0, [0.0; 3], IDENT_ROT, 1.0, &[], &[], 3, None),
+        extra::node_x("NiNode", 0, [0.0; 3], IDENT_ROT, 1.0, &[], &[], 6, None),
+        extra::collision_object("bhkCollisionObject", 1, 4),
+        extra::rigid_body("bhkRigidBody", 5, 1, [0.0; 3], &[]),
+        extra::ni_tri_strips_shape(0xAAAA, 11),
+        extra::collision_object("bhkCollisionObject", 2, 7),
+        extra::rigid_body("bhkRigidBody", 12, 1, [0.0; 3], &[]),
+        extra::packed_strips_shape(9),
+        extra::packed_strips_data(&tri6, 100, 200),
+        extra::multi_sphere_shape(0xBB, &[([0.0; 3], 0.5), ([1.0, 0.0, 0.0], 0.25)]),
+        extra::tri_strips_data(&square, &[0, 1, 2, 3]),
+        extra::list_shape(&[8, 10], 7),
+    ];
+    build(83, &["Root"], &blocks)
+}
+
+#[test]
+fn le_strips_packed_and_multi_sphere_shapes() {
+    let v = inspect(&le_collision_mesh(), WHAT_COLLISION).unwrap();
+    assert_eq!(object_of(&v, 3)["unsupported"], serde_json::json!([]));
+    assert_eq!(object_of(&v, 6)["unsupported"], serde_json::json!([]));
+
+    // bhkNiTriStripsShape: the strip 0 1 2 3 unpacks to 2 triangles, kept in
+    // NIF units (measured on real meshes: not scaled from metres), all with
+    // the shape material.
+    let a = object_of(&v, 3);
+    assert_eq!(a["triangle_count"], 2);
+    assert_eq!(a["shape_tree"]["type"], "bhkNiTriStripsShape");
+    assert_eq!(a["shape_tree"]["triangle_count"], 2);
+    assert_eq!(f32s(&a["aabb"]["max"]), [1.0, 1.0, 0.0]);
+    assert_eq!(a["materials"][0]["material"], 0xAAAA);
+    assert_eq!(a["materials"][0]["triangles"], 2);
+
+    // Packed strips: per-triangle materials come from the sub shapes; the
+    // multi sphere adds its own material. Both under one list shape.
+    let b = object_of(&v, 6);
+    let tree = &b["shape_tree"];
+    assert_eq!(tree["type"], "bhkListShape");
+    assert_eq!(tree["material"], 7);
+    assert_eq!(tree["children"][0]["type"], "bhkPackedNiTriStripsShape");
+    assert_eq!(tree["children"][0]["triangle_count"], 2);
+    assert_eq!(
+        tree["children"][0]["children"][0]["type"],
+        "hkPackedNiTriStripsData"
+    );
+    assert_eq!(tree["children"][1]["type"], "bhkMultiSphereShape");
+    let mats = b["materials"].as_array().unwrap();
+    let count = |id: u64| {
+        mats.iter()
+            .find(|m| m["material"] == id)
+            .map(|m| m["triangles"].as_u64().unwrap())
+    };
+    assert_eq!(count(100), Some(1));
+    assert_eq!(count(200), Some(1));
+    let spheres = count(0xBB).expect("multi sphere material");
+    assert!(spheres > 20, "two tessellated spheres: {spheres}");
+    assert_eq!(
+        b["triangle_count"].as_u64().unwrap(),
+        2 + spheres,
+        "packed 2 + spheres"
+    );
+    // The second triangle sits at z = 1 m.
+    assert!((f32s(&b["aabb"]["max"])[2] - U).abs() < 1e-2);
+}
+
+/// Triangle cap: four objects, each a list of 4,095 references to one sphere
+/// (the per-object visit budget), must stop at the per-file cap with a note,
+/// not allocate without bound.
+#[test]
+fn collision_triangle_cap_is_enforced_and_reported() {
+    let mut blocks = vec![extra::node_x(
+        "NiNode",
+        0,
+        [0.0; 3],
+        IDENT_ROT,
+        1.0,
+        &[],
+        &[],
+        -1,
+        None,
+    )];
+    blocks.push(extra::sphere_shape(1, 1.0)); // 1
+    blocks.push(extra::list_shape(&vec![1; 4095], 0)); // 2
+    for _ in 0..4 {
+        let rb = blocks.len() as i32 + 1;
+        blocks.push(extra::collision_object("bhkCollisionObject", 0, rb));
+        blocks.push(extra::rigid_body("bhkRigidBody", 2, 1, [0.0; 3], &[]));
+    }
+    let nif = build(100, &["Root"], &blocks);
+    let v = inspect(&nif, WHAT_COLLISION).unwrap();
+    let total = v["collision"]["triangle_count"].as_u64().unwrap();
+    assert_eq!(total, 1 << 20, "capped at exactly the per-file limit");
+    let notes: Vec<String> = v["collision"]["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|o| o["unsupported"].as_array().unwrap().clone())
+        .map(|s| s.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        notes.iter().any(|n| n.contains("triangle cap")),
+        "{notes:?}"
     );
 }
 
