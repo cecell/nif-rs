@@ -88,6 +88,99 @@ pub fn shape(
     }
 }
 
+/// Positions-only BSTriShape WITH triangles (u16 indices after the vertex data).
+#[allow(clippy::too_many_arguments)]
+pub fn shape_tris(
+    name_idx: i32,
+    flags: u16,
+    t: [f32; 3],
+    rot: [f32; 9],
+    s: f32,
+    verts: &[[f32; 3]],
+    tris: &[[u16; 3]],
+    skin: i32,
+    shader: i32,
+) -> Blk {
+    let mut b = av_prefix(name_idx, flags, t, rot, s);
+    b.extend_from_slice(&[0u8; 16]);
+    i(&mut b, skin);
+    i(&mut b, shader);
+    i(&mut b, -1);
+    let desc: u64 = (0x001u64 << 44) | 4;
+    b.extend_from_slice(&desc.to_le_bytes());
+    b.extend_from_slice(&(tris.len() as u16).to_le_bytes());
+    b.extend_from_slice(&(verts.len() as u16).to_le_bytes());
+    u(&mut b, (verts.len() * 16 + tris.len() * 6) as u32);
+    for v in verts {
+        for &c in v {
+            f(&mut b, c);
+        }
+        f(&mut b, 0.0);
+    }
+    for t in tris {
+        for &x in t {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    Blk {
+        ty: "BSTriShape",
+        body: b,
+    }
+}
+
+/// One vertex of [`rich_shape`]: position, bitangent x, UV (half-float bits),
+/// normal bytes + bitangent y, tangent bytes + bitangent z, RGBA bytes.
+pub struct RichVert {
+    pub pos: [f32; 3],
+    pub bx: f32,
+    pub uv: [u16; 2],
+    pub n: [u8; 4],
+    pub t: [u8; 4],
+    pub c: [u8; 4],
+}
+
+/// BSTriShape with position, UV, normal, tangent and colour (VF 0x03B, 32 B).
+pub fn rich_shape(
+    name_idx: i32,
+    t: [f32; 3],
+    rot: [f32; 9],
+    s: f32,
+    verts: &[RichVert],
+    tris: &[[u16; 3]],
+) -> Blk {
+    let mut b = av_prefix(name_idx, 0, t, rot, s);
+    b.extend_from_slice(&[0u8; 16]);
+    i(&mut b, -1);
+    i(&mut b, -1);
+    i(&mut b, -1);
+    let desc: u64 = (0x03Bu64 << 44) | 8;
+    b.extend_from_slice(&desc.to_le_bytes());
+    b.extend_from_slice(&(tris.len() as u16).to_le_bytes());
+    b.extend_from_slice(&(verts.len() as u16).to_le_bytes());
+    u(&mut b, (verts.len() * 32 + tris.len() * 6) as u32);
+    for v in verts {
+        for &c in &v.pos {
+            f(&mut b, c);
+        }
+        f(&mut b, v.bx);
+        for &h in &v.uv {
+            b.extend_from_slice(&h.to_le_bytes());
+        }
+        b.extend_from_slice(&v.n);
+        b.extend_from_slice(&v.t);
+        b.extend_from_slice(&v.c);
+    }
+    for t in tris {
+        for &x in t {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    Blk {
+        ty: "BSTriShape",
+        body: b,
+    }
+}
+
 /// BSTriShape with positions + skinning data (vertex_desc 0x041, stride 7 words:
 /// pos 4 floats... here xyz + bitangent-x pad, then 4 half weights + 4 u8 indices).
 pub fn skinned_shape(name_idx: i32, verts: &[([f32; 3], [f32; 4], [u8; 4])], skin: i32) -> Blk {

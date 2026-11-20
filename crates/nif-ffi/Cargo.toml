@@ -1,6 +1,6 @@
 [package]
 name = "nif-ffi"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 description = "C ABI static library over nif-header for the C++ plugin editor (skqeedit)"
 

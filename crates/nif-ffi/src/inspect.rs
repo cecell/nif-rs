@@ -67,6 +67,8 @@ pub mod code {
     pub const NOT_REPRESENTABLE: i32 = 8;
     /// `nif_replace_strings`: `map_json` is not a valid old -> new string map.
     pub const INVALID_MAP: i32 = 9;
+    /// `nif_intersect`: `options_json` (or a placement) is invalid.
+    pub const INVALID_OPTIONS: i32 = 10;
 }
 
 /// An error with its ABI return code.
@@ -78,7 +80,7 @@ pub struct InspectError {
     pub message: String,
 }
 
-fn err(code: i32, message: impl Into<String>) -> InspectError {
+pub(crate) fn err(code: i32, message: impl Into<String>) -> InspectError {
     InspectError {
         code,
         message: message.into(),
@@ -87,7 +89,7 @@ fn err(code: i32, message: impl Into<String>) -> InspectError {
 
 /// Shortest-repr f32 as a JSON number (round-trips to the identical f32);
 /// non-finite becomes `null`.
-fn jf(v: f32) -> Value {
+pub(crate) fn jf(v: f32) -> Value {
     if !v.is_finite() {
         return Value::Null;
     }
@@ -99,7 +101,7 @@ fn jf(v: f32) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn jvec3(v: [f32; 3]) -> Value {
+pub(crate) fn jvec3(v: [f32; 3]) -> Value {
     Value::Array(v.iter().map(|&c| jf(c)).collect())
 }
 
@@ -134,6 +136,18 @@ pub fn inspect(buf: &[u8], what: u32) -> Result<Value, InspectError> {
         ));
     }
 
+    let needs_extras = what & (WHAT_BOUNDS | WHAT_STRINGS | WHAT_SKIN | WHAT_TEXTURES) != 0;
+    let (nif, extras) = parse_checked(buf, needs_extras)?;
+    inspect_parsed(&nif, &extras, buf, what)
+}
+
+/// Version / size checks, then the parse (and the extras scan if asked). Shared
+/// by every entry point so they all refuse the same inputs the same way.
+pub(crate) fn parse_checked(
+    buf: &[u8],
+    needs_extras: bool,
+) -> Result<(NifFile, NifExtras), InspectError> {
+    check_len(buf.len())?;
     let versions = peek_versions(buf).map_err(|e| err(code::PARSE, e.to_string()))?;
     let supported = versions.version == 0x1402_0007
         && versions.user_version == Some(12)
@@ -174,34 +188,41 @@ pub fn inspect(buf: &[u8], what: u32) -> Result<Value, InspectError> {
         NifError::UnsupportedVersion { .. } => err(code::UNSUPPORTED_FORMAT, e.to_string()),
         other => err(code::PARSE, other.to_string()),
     })?;
-    let needs_extras = what & (WHAT_BOUNDS | WHAT_STRINGS | WHAT_SKIN | WHAT_TEXTURES) != 0;
     let extras = if needs_extras {
         NifFile::scan_extras(buf).map_err(|e| err(code::PARSE, e.to_string()))?
     } else {
         NifExtras::default()
     };
+    Ok((nif, extras))
+}
 
+fn inspect_parsed(
+    nif: &NifFile,
+    extras: &NifExtras,
+    buf: &[u8],
+    what: u32,
+) -> Result<Value, InspectError> {
     let mut out = Map::new();
     if what & WHAT_HEADER != 0 {
-        out.insert("header".into(), header_section(&nif));
+        out.insert("header".into(), header_section(nif));
     }
     if what & WHAT_BOUNDS != 0 {
-        out.insert("bounds".into(), bounds_section(&nif, &extras));
+        out.insert("bounds".into(), bounds_section(nif, extras));
     }
     if what & WHAT_TEXTURES != 0 {
-        out.insert("textures".into(), textures_section(&nif, &extras));
+        out.insert("textures".into(), textures_section(nif, extras));
     }
     if what & WHAT_STRINGS != 0 {
-        out.insert("strings".into(), strings_section(&nif, &extras, buf));
+        out.insert("strings".into(), strings_section(nif, extras, buf));
     }
     if what & WHAT_SKIN != 0 {
-        out.insert("skin".into(), skin_section(&nif, &extras));
+        out.insert("skin".into(), skin_section(nif, extras));
     }
     if what & WHAT_EXTRA_DATA != 0 {
-        out.insert("extra_data".into(), extra_data_section(&nif));
+        out.insert("extra_data".into(), extra_data_section(nif));
     }
     if what & WHAT_COLLISION != 0 {
-        out.insert("collision".into(), collision_section(&nif));
+        out.insert("collision".into(), collision_section(nif));
     }
     Ok(Value::Object(out))
 }
@@ -239,20 +260,20 @@ fn header_section(nif: &NifFile) -> Value {
 // ---------------------------------------------------------------- transforms
 
 #[derive(Clone, Copy)]
-struct Xf {
+pub(crate) struct Xf {
     /// True row-major rotation: `x' = r[0]*x + r[1]*y + r[2]*z`.
-    rot: [f32; 9],
-    trans: [f32; 3],
-    scale: f32,
+    pub(crate) rot: [f32; 9],
+    pub(crate) trans: [f32; 3],
+    pub(crate) scale: f32,
 }
 
-const IDENT: Xf = Xf {
+pub(crate) const IDENT: Xf = Xf {
     rot: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
     trans: [0.0; 3],
     scale: 1.0,
 };
 
-fn rot_apply(m: &[f32; 9], v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn rot_apply(m: &[f32; 9], v: [f32; 3]) -> [f32; 3] {
     [
         m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
         m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
@@ -276,15 +297,15 @@ impl Xf {
     /// skinned shapes with rotated bones, this convention makes
     /// `boneWorld * skinToBone` agree across a shape's bones 2,392 times, the
     /// transposed one 4 times (`tests/real_meshes.rs`).
-    fn from_parts(rot: [f32; 9], trans: [f32; 3], scale: f32) -> Xf {
+    pub(crate) fn from_parts(rot: [f32; 9], trans: [f32; 3], scale: f32) -> Xf {
         Xf { rot, trans, scale }
     }
 
-    fn from_skin(t: &SkinTransform) -> Xf {
+    pub(crate) fn from_skin(t: &SkinTransform) -> Xf {
         Xf::from_parts(t.rotation, t.translation, t.scale)
     }
 
-    fn apply(&self, v: [f32; 3]) -> [f32; 3] {
+    pub(crate) fn apply(&self, v: [f32; 3]) -> [f32; 3] {
         let r = rot_apply(
             &self.rot,
             [v[0] * self.scale, v[1] * self.scale, v[2] * self.scale],
@@ -297,7 +318,7 @@ impl Xf {
     }
 
     /// `self` (parent) applied after `local`: world = parent * (T * R * S).
-    fn compose(&self, local: &Xf) -> Xf {
+    pub(crate) fn compose(&self, local: &Xf) -> Xf {
         let t = rot_apply(
             &self.rot,
             [
@@ -318,7 +339,7 @@ impl Xf {
     }
 }
 
-fn is_bare_geometry_holder(s: &NifShapeBlock) -> bool {
+pub(crate) fn is_bare_geometry_holder(s: &NifShapeBlock) -> bool {
     matches!(s.block_type.as_str(), "NiTriShapeData" | "NiTriStripsData")
 }
 
@@ -326,10 +347,10 @@ const MAX_DEPTH: usize = 512;
 
 /// World transforms of every node / shape reachable from the root, in two
 /// variants: root transform excluded (`world`) and included (`world_root`).
-struct Walk<'a> {
-    nif: &'a NifFile,
-    world: Vec<Option<Xf>>,
-    world_root: Vec<Option<Xf>>,
+pub(crate) struct Walk<'a> {
+    pub(crate) nif: &'a NifFile,
+    pub(crate) world: Vec<Option<Xf>>,
+    pub(crate) world_root: Vec<Option<Xf>>,
     /// Shapes reached, in visit order, with their inherited Hidden state.
     shapes: Vec<(usize, bool)>,
     depth_exceeded: bool,
@@ -374,7 +395,10 @@ impl Walk<'_> {
     }
 }
 
-fn skin_instance<'a>(nif: &'a NifFile, s: &NifShapeBlock) -> Option<&'a NifSkinInstanceBlock> {
+pub(crate) fn skin_instance<'a>(
+    nif: &'a NifFile,
+    s: &NifShapeBlock,
+) -> Option<&'a NifSkinInstanceBlock> {
     match nif.block(usize::try_from(s.skin_ref).ok()?) {
         Some(NifBlock::SkinInstance(si)) => Some(si),
         _ => None,
@@ -390,26 +414,19 @@ fn has_physics_constraint(nif: &NifFile) -> bool {
         .any(|b| b.block_type().contains("Constraint"))
 }
 
-/// Bind-pose positions of a skinned shape's vertices, as the engine skins
-/// them: `v' = sum_k w_k * boneWorld[i_k] * skinToBone[i_k] * overall * v`
-/// (weights normalised). `worlds` decides whether the root transform is in.
-fn skinned_points(
+/// Per-bone matrices `boneWorld * skinToBone * overall` (never empty), or the
+/// placement reason string when the skin cannot be resolved.
+pub(crate) fn skin_matrices(
     nif: &NifFile,
-    s: &NifShapeBlock,
     si: &NifSkinInstanceBlock,
     worlds: &[Option<Xf>],
-    physics_rig: bool,
-    extras: &NifExtras,
-) -> (Vec<[f32; 3]>, &'static str) {
-    if physics_rig {
-        return (s.verts.clone(), "skin_unposed_physics_rig");
-    }
+) -> Result<Vec<Xf>, &'static str> {
     let sd = match usize::try_from(si.skin_data_ref)
         .ok()
         .and_then(|i| nif.block(i))
     {
         Some(NifBlock::SkinData(sd)) => sd,
-        _ => return (s.verts.clone(), "skin_no_skin_data"),
+        _ => return Err("skin_no_skin_data"),
     };
     let overall = Xf::from_skin(&sd.overall_transform);
     let mats: Vec<Xf> = si
@@ -425,9 +442,31 @@ fn skinned_points(
             bone_world.compose(&bind).compose(&overall)
         })
         .collect();
-    let Some(first) = mats.first().copied() else {
-        return (s.verts.clone(), "skin_no_bones");
+    if mats.is_empty() {
+        return Err("skin_no_bones");
+    }
+    Ok(mats)
+}
+
+/// Bind-pose positions of a skinned shape's vertices, as the engine skins
+/// them: `v' = sum_k w_k * boneWorld[i_k] * skinToBone[i_k] * overall * v`
+/// (weights normalised). `worlds` decides whether the root transform is in.
+pub(crate) fn skinned_points(
+    nif: &NifFile,
+    s: &NifShapeBlock,
+    si: &NifSkinInstanceBlock,
+    worlds: &[Option<Xf>],
+    physics_rig: bool,
+    extras: &NifExtras,
+) -> (Vec<[f32; 3]>, &'static str) {
+    if physics_rig {
+        return (s.verts.clone(), "skin_unposed_physics_rig");
+    }
+    let mats = match skin_matrices(nif, si, worlds) {
+        Ok(m) => m,
+        Err(reason) => return (s.verts.clone(), reason),
     };
+    let first = mats[0];
     if let (Some(w), Some(ix)) = (&s.bone_weights, &s.bone_indices)
         && w.len() == s.verts.len()
         && ix.len() == s.verts.len()
@@ -573,7 +612,10 @@ fn root_block(nif: &NifFile) -> Option<usize> {
     }
 }
 
-fn bounds_section(nif: &NifFile, extras: &NifExtras) -> Value {
+/// The scene walk plus the shapes it placed `(block, hidden, orphan)` and
+/// whether the file is a physics-articulated rig. Shared by BOUNDS,
+/// `nif_intersect` and `nif_vbo` so they place shapes identically.
+pub(crate) fn prepare_walk(nif: &NifFile) -> (Walk<'_>, Vec<(usize, bool, bool)>, bool) {
     let root = root_block(nif);
     let n = nif.blocks.len();
     let mut walk = Walk {
@@ -600,7 +642,11 @@ fn bounds_section(nif: &NifFile, extras: &NifExtras) -> Value {
     }
     placed.sort_by_key(|p| p.0);
     let physics_rig = has_physics_constraint(nif);
+    (walk, placed, physics_rig)
+}
 
+fn bounds_section(nif: &NifFile, extras: &NifExtras) -> Value {
+    let (walk, placed, physics_rig) = prepare_walk(nif);
     let (mut all, mut visible, mut with_root) = (Aabb::empty(), Aabb::empty(), Aabb::empty());
     let mut shapes = Vec::new();
     let mut skipped = Vec::new();
@@ -680,7 +726,7 @@ fn bounds_section(nif: &NifFile, extras: &NifExtras) -> Value {
 
 // ------------------------------------------------------------------ textures
 
-fn textures_section(nif: &NifFile, extras: &NifExtras) -> Value {
+pub(crate) fn textures_section(nif: &NifFile, extras: &NifExtras) -> Value {
     let mut out = Vec::new();
     for (i, b) in nif.blocks.iter().enumerate() {
         let NifBlock::Shape(s) = b else { continue };

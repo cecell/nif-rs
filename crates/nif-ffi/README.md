@@ -450,6 +450,193 @@ not verify (whether or not the map matched anything in it).
 section). A header entry is listed once however many blocks reference it.
 `out_report_json` may be NULL. All three out buffers are freed with `nif_free`.
 
+## `nif_intersect` (Batch D, 1.3.0)
+
+```c
+int nif_intersect(const uint8_t* a, size_t a_len, const NifPlacement* pa,
+                  const uint8_t* b, size_t b_len, const NifPlacement* pb,
+                  const char* options_json, char** out_json, char** err);
+```
+
+Two meshes, each with a placement (`pos`, `rot` radians x/y/z **as stored in a
+plugin REFR `DATA`**, `scale`, 0 = 1.0): do they intersect, and what share of each
+volume lies inside the other?
+
+**Rotation convention.** `M = Rx(-x) * Ry(-y) * Rz(-z)` (right-handed `Rk`), i.e.
+CommonLibSSE-NG `NiMatrix3::SetEulerAnglesXYZ` (the engine's own); `world = pos +
+scale * M * local`. A positive Z angle turns +X toward -Y (clockwise seen from
+above, the CK's sign): `rot = (0, 0, pi/2)` puts a mesh that ran along +X along
+-Y. The same convention is in occluder-solver `euler.rs`. Evidence that it is
+how the GAME builds a reference's world matrix (not only what the NiMatrix3
+helper computes): render-view's `model_matrix` (`scene_render.rs`) places REFRs
+with `forward_rot(rx, ry, rz).transpose()`, where `forward_rot` is `Rz(z) Ry(y)
+Rx(x)` in Skyrim axes (render-view's Y-up remap `(x, y, z) -> (x, z, -y)` is a
+proper rotation, so conjugating by it keeps each elementary rotation and angle);
+its transpose is exactly `Rx(-x) Ry(-y) Rz(-z)`, and translation / scale compose
+as `T * R * S`. That matrix was checked against the director's live game on
+2026-08-12 with three anchors no other order satisfies at once (test
+`placement_is_inverse_euler`): pure-yaw refs 0009DCFA / 0005ED90 correct only at
+`-yaw`, ref 0009DD04 (rx ~180) unchanged, and the tilted ref 00060182 (rx 91.6,
+ry -1.1, rz 62.7), wrong under both yaw signs, correct only under the full
+transpose. Like the game (render-view, same date: BarLeft01 / DeerSkullHornsStatic)
+the root node's own transform is not applied. TES5Edit stores the three floats raw
+(`wbVec3Rot`) and carries no matrix, so it neither confirms nor contradicts it. A
+caller who would rather not rely on it passes `"matrix"`.
+
+`options_json` (NULL / empty = defaults): `"geometry"`: `"visual"` (default: the
+shapes BOUNDS measures, skinned ones in rest pose, minus the categories below),
+`"collision"` (nif-header collision triangles of the solid-layer objects; every
+object if none is solid) or `"both"`. `"voxel"`: voxel edge in game units (default:
+auto, so the smaller mesh spans 64 voxels on its largest axis, coarsened in 1.25x
+steps until each mesh's grid is at most 64 M cells; an explicit `voxel` needing more
+is refused, `NIF_ERR_TOO_LARGE`). `"matrix": {"a": [9], "b": [9]}`: a row-major 3x3
+(`M * v`) that replaces the rotation of that placement. `"solidify"`: `"union"`
+(default), `"per_shape"` or `"hybrid"` (below). `"include"`: an array of visual shape
+categories to count that are left out by default: `"alpha_blend"` (NiAlphaProperty
+blending on, normal or additive; alpha TEST alone is not a category), `"effect_shader"`
+(BSEffectShaderProperty: glows, fx planes), `"decal"` (SLSF1 Decal or Dynamic_Decal,
+bits 26 / 27), `"hidden"` (own or ancestor Hidden flag), `"editor_marker"` (the CK's
+invisible marker shapes). Decals and alpha cards are not volume, and a glass pane
+must not make a wall thicker; the notes say how many shapes each category left out.
+`"max_tri_pairs"`: cap on exact triangle tests for `surfaces_touch` (default 20 M).
+Unknown keys or bad values -> `NIF_ERR_INVALID_OPTIONS`.
+
+Volume is measured by solidifying with ray parity along the three axes (two of three
+must say inside, so the small holes real meshes have do not matter). By default all
+of a mesh's shapes go into ONE raster (`"union"`, occluder-solver's way): walls split
+into open pieces that close together get their volume (a cube of 6 separate plane
+shapes is a cube), but where two closed shapes of one mesh overlap, parity cancels
+and the shared part is lost. `"per_shape"` (Batch D's original) solidifies each shape
+alone and ORs them: no overlap loss, but split walls get no volume and a lone concave
+shell can be over-filled. `"hybrid"` ORs both. Measured on 300 loose multi-shape
+architecture meshes with solid-layer collision (visual / collision volume, p10 /
+median / p90; `real_solidify_modes`): union 0.76 / 1.00 / 1.09, per_shape 0.27 /
+0.85 / 1.15, hybrid 0.80 / 1.02 / 1.28 -- union is closest. Both meshes use one voxel
+size and one lattice. Meshes with no closed volume (a plane, an open shell) have
+volume 0 and a `null` percentage, with a note.
+
+`surfaces_touch` is an exact triangle/triangle test (so shells that cross without
+volume still count as intersecting), with a BVH broad phase over the overlap of the
+two world AABBs. After `max_tri_pairs` exact tests without finding a crossing it
+stops: `surfaces_touch` is then `null`, `surfaces_touch_capped` true, and a note
+says so (`intersects` then rests on the volume alone). `tri_pairs_tested` is the
+count run. Measured: the largest loose meshes (689k / 558k / 293k / 278k triangles)
+against each other or a nested copy resolve in under 0.35 s and 2,300 pairs at most;
+an adversarial case where every box overlaps (1,000 slivers x 21,000 triangles)
+reaches the 20 M default cap in 3.6 s (release).
+
+### `intersect`
+
+```
+{ "geometry": "visual",
+  "world_aabb_a": { "min": [0, 0, 0], "max": [0, 0, 0] }, "world_aabb_b": null,
+  "intersects": true, "surfaces_touch": true, "surfaces_touch_capped": false,
+  "tri_pairs_tested": 0,
+  "volume_a": 0.0, "volume_b": 0.0, "overlap_volume": 0.0,
+  "pct_a_inside_b": 0.0, "pct_b_inside_a": 0.0,
+  "voxel_size": 1.0,
+  "error_estimate": { "method": "", "surface_voxels_a": 0, "surface_voxels_b": 0,
+                      "surface_voxels_overlap": 0, "volume_voxels_a": 0,
+                      "volume_voxels_b": 0, "overlap_voxels": 0,
+                      "volume_a_rel_error_pct": 0.0, "volume_b_rel_error_pct": 0.0,
+                      "pct_a_inside_b_abs_error": 0.0, "pct_b_inside_a_abs_error": 0.0 },
+  "notes": [ "" ],
+  "visual": { }, "collision": { } }
+```
+
+With `"geometry": "both"` the top level is `{"geometry": "both", "visual": {...},
+"collision": {...}}`, each holding the keys above (without `geometry`). Volumes are
+game units cubed, percentages 0-100. `error_estimate`: volumes are counted by voxel
+centres, so each count is uncertain by about half its boundary layer (set voxels with
+a clear 6-neighbour). `volume_a_rel_error_pct = 50 * surface_voxels_a /
+volume_voxels_a`; `pct_a_inside_b_abs_error = 50 * (surface_voxels_overlap / n_a +
+overlap_voxels * surface_voxels_a / n_a^2)` points (first-order error of
+`overlap / n_a`), and likewise for b. It is a CONSERVATIVE bound, not a typical
+error. `error_estimate_covers_analytic_errors` checks it against exact volumes (a
+192 x 96 sphere pair at two offsets, a 256-gon prism cut in half by a box, cubes
+offset by half) at 16 / 32 / 64 voxels across and 4 lattice offsets each: never
+exceeded; actual / bound at most 0.22 and usually under 0.05. E.g. two r = 50
+spheres 40 apart at 64 voxels across: actual pct error 0.00-0.03 points, bound 3.84;
+at 16 across: 0.6-1.4 points, bound 13.8-14.1. If a mesh has no geometry of the
+requested kind, `voxel_size` and `error_estimate` are `null`.
+
+## `nif_vbo` (Batch D, 1.3.0)
+
+```c
+int nif_vbo(const uint8_t* buf, size_t len, uint32_t flags,
+            uint8_t** out_buf, size_t* out_len, char** out_layout_json, char** err);
+```
+
+One blob, and per shape an interleaved vertex buffer followed by an index buffer
+(u32, or u16 with `NIF_VBO_INDEX_U16`), each 4-byte aligned. Position (f32x3) is
+always the first attribute; `NORMAL`, `UV`, `COLOR` (u8x4 RGBA unorm), `TANGENT`,
+`BITANGENT` follow in that order when asked for (missing data is filled with
+`0 0 1`, `0 0`, white, `1 0 0`, `0 1 0`; the layout says `present`). Placement is
+BOUNDS' (node transforms into the mesh's root space, root node's own transform
+excluded, skinned shapes in rest pose; normals and tangents are rotated with the
+positions). `NIF_VBO_NO_TRANSFORM` keeps shape-local vertices and gives each
+unskinned shape's `transform` (and each skinned shape's `skin`, below).
+`NIF_VBO_BIND_SKIN` keeps skinned shapes unposed (shape-local), appends
+`bone_indices` (u8x4, into `skin.bones`) and `bone_weights` (f32x4) and gives the
+bone names, `skin_to_bone` and `bone_world` transforms and the overall skin
+transform. Hidden shapes are included with `hidden: true`. Triangles with an
+out-of-range index are dropped (`dropped_triangles`).
+
+Attribute facts (checked by `real_vbo_attribute_checks` over 1,000 loose meshes,
+4,492 shapes, 18 M direction vectors, 676 k textured triangles, and by unit tests):
+
+1. **Positions** with the default placement give exactly BOUNDS' per-shape `aabb`
+   (0 mismatches).
+2. **Normals, tangents, bitangents** are rotated by the rotation part only (scale
+   ignored) and re-normalised in every space, also shape-local / unposed ones (the
+   stored bytes are quantised: up to 1.4% off unit before).
+3. **Tangent naming is nif.xml's, i.e. Bethesda's, and it is swapped** relative
+   to the usual GPU meaning: the `tangent` attribute follows **+dP/dv** (634 k of
+   676 k triangles within |cos| > 0.9, 340 negative) and the `bitangent` attribute
+   follows **+dP/du** (575 k, 493 negative). A shader wanting `T = dP/du` uses
+   `bitangent`.
+4. **UV** is passed through unflipped: the NIF's own convention, `v = 0` at the
+   top of the image (Direct3D style). An OpenGL consumer flips `v` itself.
+5. **Colour** is RGBA8 in that byte order (BSTriShape bytes as stored; NiTriShape
+   floats `* 255`, rounded, clamped).
+6. **Indices**: the source triangles are u16 in every Skyrim shape type, so a u16
+   index buffer can never overflow; there is nothing to refuse.
+7. **Transforms** in the layout (`transform`, `skin_to_bone`, `bone_world`,
+   `overall_transform`) apply as `v' = R (s v) + t` with `rotation` row-major
+   (`x' = r0 x + r1 y + r2 z`). GPU skinning: `v' = sum_k w_k bone_world[i_k] *
+   skin_to_bone[i_k] * overall_transform * v`, weights normalised -- the BOUNDS
+   rest-pose convention; `bind_skin_layout_reproduces_the_rest_pose` checks a
+   skinning pass written only from the layout against the rest-pose positions with
+   non-identity skin transforms.
+
+### `vbo_layout`
+
+```
+{ "flags": 0, "blob_len": 0, "skipped": [ "" ],
+  "shapes": [ { "name": "", "block": 0, "type": "",
+                "vertex_offset": 0, "vertex_count": 0, "stride": 0,
+                "attributes": [ { "name": "", "offset": 0, "format": "", "present": true } ],
+                "index_offset": 0, "index_count": 0, "index_format": "u32",
+                "dropped_triangles": 0, "hidden": false, "skinned": false,
+                "placement": "", "space": "root",
+                "textures": { "shape_block": 0, "shape_name": "", "shape_type": "",
+                              "shader_block": 0, "shader_block_type": "", "shader_type": 0,
+                              "shader_name": "", "material_path": "", "texture_set_block": 0,
+                              "slots": [ { "slot": 0, "path": "" } ],
+                              "effect_source_texture": "" },
+                "shader": { "block": 0, "type": "", "shader_type": 0, "flags1": 0, "flags2": 0,
+                            "uv_offset": [0, 0], "uv_scale": [1, 1] },
+                "alpha": { "block": 0, "flags": 0, "threshold": 0 },
+                "transform": { "rotation": [0], "translation": [0, 0, 0], "scale": 1.0 },
+                "skin": { "overall_transform": { "rotation": [0], "translation": [0, 0, 0], "scale": 1.0 },
+                          "bones": [ { "index": 0, "block": 0, "name": "",
+                                       "skin_to_bone": null, "bone_world": null } ] } } ] }
+```
+
+`textures` is the matching entry of the `textures` section (same keys), `null`
+without one. `transform` appears with `NO_TRANSFORM` on unskinned shapes, `skin`
+on skinned shapes left in bind space (`BIND_SKIN` or `NO_TRANSFORM`).
+
 ## Tests
 
 `cargo test -p nif-header -p nif-ffi -p occluder-solver`:
@@ -484,6 +671,35 @@ section). A header entry is listed once however many blocks reference it.
      `NiStringsExtraData` strings, 2.2M texture slots); every greyscale / sky /
      palette string replaced longer and back in 1,889 files, 38,858 replacements,
      0 errors / round-trip failures.
+
+0b. Batch D: `tests/intersect.rs` (cubes offset by half -> 50 / 50 within 1 point, cube
+   inside a cube 100 % / 12.5 %, disjoint, same mesh same place 100 / 100, scale, the
+   REFR rotation with a probe on each side proving the sign, the `matrix` override,
+   open shell, plane + `surfaces_touch`, voxel budget, options errors, collision /
+   both, C ABI, README key check + a case proving it fires), `tests/vbo.rs` (blob bytes
+   vs decoded data, offsets / stride / alignment, every flag, rest pose vs bind skin,
+   dropped triangles, C ABI, README key check, a checker-can-fail case),
+   `tests/fuzz_batch_d.rs` (truncations, flips, absurd coordinates), and
+   `#[ignore]`d `tests/real_batch_d.rs` (`real_vbo_sweep`: every layout entry in
+   bounds and every index < vertex count over 2,000 loose meshes x 4 flag sets;
+   `real_intersect_table_and_chair`). `nif-header` `solid` unit tests;
+   `occluder-solver` `candidate_frames_are_deterministic_for_equal_weights` (fails with
+   a `HashMap`) and the ignored `owner_vs_target` count.
+   Review additions (Opus, 2026-11-20): a cube of 6 separate plane shapes has its
+   volume (fails with per-shape solidifying), overlapping closed shapes document
+   union's loss, the five shape categories left out by default and each brought back
+   by `include` (alpha TEST alone still counts), the `surfaces_touch` pair cap exact
+   and flagged, the BVH pruning to neighbours, `error_estimate` against analytic
+   spheres / prisms / cubes, `c_smoke_fixture_and_expectations`; in `vbo.rs` a GPU
+   skinning pass from the layout reproducing the rest pose with non-identity skin
+   transforms, `skin` on NO_TRANSFORM skinned shapes, unit directions in every
+   space; in occluder-solver `collision_is_placed_by_the_owner_node` (owner !=
+   target). Ignored: `real_solidify_modes`, `real_touch_worst_pairs`,
+   `real_vbo_attribute_checks`, `surfaces_touch_default_cap_timing` (release).
+   **C ABI smoke**: `tests/c_smoke/build_and_run.bat` builds the release staticlib,
+   compiles `smoke.cpp` against `include/nif_api.h` with MSVC 14.44 `/MD /W4 /WX`,
+   links it with the native libs above and runs it on `cube.nif` (every export,
+   error paths, freeing); exit code 0 = PASS.
 
 1. `tests/sections.rs`: each section on synthetic NIFs (EXTRA_DATA and COLLISION
    included: every extra-data payload on SE and LE, strings with block + field, owner

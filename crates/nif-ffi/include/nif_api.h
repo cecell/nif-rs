@@ -46,7 +46,7 @@ extern "C" {
 #endif
 
 /* Must equal the string nif_version() returns (a Rust test checks this). */
-#define NIF_API_VERSION "nif-ffi 1.2.0"
+#define NIF_API_VERSION "nif-ffi 1.3.0"
 
 /* ---- return codes ------------------------------------------------------- */
 #define NIF_OK                      0 /* success                                   */
@@ -59,6 +59,7 @@ extern "C" {
 #define NIF_ERR_REFUSED             7 /* nif_replace_strings declined to write: length overflow, or the result failed its read-back checks */
 #define NIF_ERR_NOT_REPRESENTABLE   8 /* nif_replace_strings: a new string has a character Windows-1252 cannot hold */
 #define NIF_ERR_INVALID_MAP         9 /* nif_replace_strings: map_json is not a {"old":"new",...} object of strings */
+#define NIF_ERR_INVALID_OPTIONS    10 /* nif_intersect: options_json or a placement is invalid */
 
 /* ---- nif_inspect what_flags --------------------------------------------- */
 #define NIF_WHAT_HEADER     0x01u /* header facts, block types, string table            */
@@ -114,6 +115,67 @@ int nif_inspect(const uint8_t* buf, size_t len, uint32_t what_flags,
 int nif_replace_strings(const uint8_t* buf, size_t len, const char* map_json,
                         uint8_t** out_buf, size_t* out_len,
                         char** out_report_json, char** err);
+
+/* ---- nif_intersect ------------------------------------------------------- */
+
+/* A placed reference as a plugin REFR stores it: position, rotation in RADIANS
+ * about x / y / z exactly as in REFR DATA, and scale (0 means 1.0).  The
+ * rotation is turned into a matrix by the engine's convention, M = Rx(-x)
+ * Ry(-y) Rz(-z) (CommonLibSSE-NG NiMatrix3::SetEulerAnglesXYZ): a positive Z
+ * angle turns +X toward -Y.  world = pos + scale * M * local. */
+typedef struct NifPlacement {
+    float pos[3];
+    float rot[3];
+    float scale;
+} NifPlacement;
+
+/*
+ * Do two placed meshes intersect, and what share of each lies inside the other?
+ * Each mesh is solidified with a voxel grid (volume of a closed or nearly
+ * closed shell; open surfaces have volume 0), both in one common lattice.
+ * pa / pb may be NULL (identity).  options_json may be NULL or "" or a JSON
+ * object: {"geometry": "visual"|"collision"|"both", "voxel": <game units>,
+ * "matrix": {"a": [9 floats], "b": [9 floats]},
+ * "solidify": "union"|"per_shape"|"hybrid", "include": [category, ...],
+ * "max_tri_pairs": <n>} -- "matrix" is a row-major 3x3 applied as M * v that
+ * REPLACES the rotation of that placement; "include" adds back visual shapes
+ * left out by default ("alpha_blend", "effect_shader", "decal", "hidden",
+ * "editor_marker"); "max_tri_pairs" (default 20 M) caps the exact
+ * surfaces_touch test, which is then null with "surfaces_touch_capped": true.
+ * Unknown keys -> NIF_ERR_INVALID_OPTIONS.  A voxel size needing more than
+ * 64 M cells for one mesh -> NIF_ERR_TOO_LARGE (with no "voxel", the size is
+ * coarsened to fit).
+ * On success *out_json is the report (README.md); free it with nif_free().
+ * out_json must not be NULL; err may be NULL.
+ */
+int nif_intersect(const uint8_t* a, size_t a_len, const NifPlacement* pa,
+                  const uint8_t* b, size_t b_len, const NifPlacement* pb,
+                  const char* options_json, char** out_json, char** err);
+
+/* ---- nif_vbo ------------------------------------------------------------- */
+#define NIF_VBO_NORMAL       0x001u /* normal    f32x3 (default 0 0 1)            */
+#define NIF_VBO_UV           0x002u /* uv        f32x2, as stored (v = 0 at top)  */
+#define NIF_VBO_COLOR        0x004u /* colour    u8x4 RGBA unorm (default white)  */
+#define NIF_VBO_TANGENT      0x008u /* tangent   f32x3 (nif.xml name: follows +dP/dv) */
+#define NIF_VBO_BITANGENT    0x010u /* bitangent f32x3 (nif.xml name: follows +dP/du) */
+#define NIF_VBO_INDEX_U16    0x100u /* u16 indices instead of u32                 */
+#define NIF_VBO_NO_TRANSFORM 0x200u /* shape-local verts; layout gives transforms */
+#define NIF_VBO_BIND_SKIN    0x400u /* skinned shapes: unposed verts + bone u8x4 indices + f32x4 weights, layout lists bones */
+
+/*
+ * GPU buffers for every renderable shape, one blob.  Position (f32x3) is
+ * always present; flags add attributes, all interleaved in the order listed
+ * above.  For each shape the blob holds its vertex buffer then its index
+ * buffer, each 4-byte aligned; *out_layout_json says where (README.md).
+ * Default placement matches NIF_WHAT_BOUNDS: node transforms applied into the
+ * mesh's root space (the root node's own transform excluded), skinned shapes in
+ * their bind-pose rest shape.  Hidden shapes are included (flag "hidden").
+ * Free *out_buf and *out_layout_json with nif_free().  All out pointers except
+ * err must be non-NULL.
+ */
+int nif_vbo(const uint8_t* buf, size_t len, uint32_t flags,
+            uint8_t** out_buf, size_t* out_len, char** out_layout_json,
+            char** err);
 
 /* Release memory returned by this library.  nif_free(NULL) does nothing. */
 void nif_free(void* p);
