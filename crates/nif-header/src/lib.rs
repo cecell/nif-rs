@@ -36,6 +36,7 @@ mod blockread;
 mod blocks;
 pub mod collision;
 mod compat;
+pub mod edit;
 mod error;
 pub mod extra_data;
 mod parser;
@@ -55,7 +56,7 @@ pub use compat::{
 };
 pub use error::{NifError, Result};
 pub use extra_data::ObjectLinks;
-pub use parser::decode_nif_string;
+pub use parser::{decode_nif_string, encode_nif_string};
 
 use parser::{
     compute_normals, parse_block, parse_dismember_parts, parse_header, parse_skin_data_weights,

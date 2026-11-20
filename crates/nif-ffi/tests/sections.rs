@@ -562,6 +562,7 @@ fn header_and_rust_exports_do_not_drift() {
         "functions declared in nif_api.h vs #[no_mangle] exports in lib.rs"
     );
     assert!(h.contains(&"nif_inspect".to_string()));
+    assert!(h.contains(&"nif_replace_strings".to_string()));
 }
 
 #[test]
@@ -596,6 +597,8 @@ fn header_codes_match_rust_codes() {
     assert_eq!(get("NIF_ERR_TOO_LARGE"), code::TOO_LARGE);
     assert_eq!(get("NIF_ERR_UNSUPPORTED_FLAGS"), code::UNSUPPORTED_FLAGS);
     assert_eq!(get("NIF_ERR_REFUSED"), code::REFUSED);
+    assert_eq!(get("NIF_ERR_NOT_REPRESENTABLE"), code::NOT_REPRESENTABLE);
+    assert_eq!(get("NIF_ERR_INVALID_MAP"), code::INVALID_MAP);
     let flag = |name: &str| -> u32 {
         let l = text
             .lines()

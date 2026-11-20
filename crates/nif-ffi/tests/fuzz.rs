@@ -58,6 +58,52 @@ fn run(bytes: &[u8]) -> bool {
     inspect(bytes, ALL).is_ok()
 }
 
+/// Random map over `bytes`' own strings (plus junk): must never panic, and any
+/// output must re-parse and inspect.
+fn fuzz_replace(bytes: &[u8], rng: &mut Rng, stats: &mut [usize; 3]) {
+    let Ok(v) = inspect(bytes, WHAT_STRINGS) else {
+        return;
+    };
+    let mut vals: Vec<String> = Vec::new();
+    for e in v["strings"]["header"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(v["strings"]["blocks"].as_array().into_iter().flatten())
+    {
+        if let Some(s) = e["value"].as_str() {
+            vals.push(s.to_string());
+        }
+    }
+    if vals.is_empty() {
+        stats[2] += 1;
+        return;
+    }
+    let mut map = serde_json::Map::new();
+    for _ in 0..(1 + rng.next() % 4) {
+        let old = vals[(rng.next() as usize) % vals.len()].clone();
+        let new = match rng.next() % 6 {
+            0 => String::new(),
+            1 => "x".repeat((rng.next() % 300) as usize),
+            2 => old.to_ascii_uppercase(),
+            3 => "caf\u{e9}".to_string(),
+            4 => "\u{65e5}".to_string(),
+            _ => format!("{old}{old}"),
+        };
+        map.insert(old, serde_json::Value::String(new));
+    }
+    match nif_ffi::replace::replace_strings(bytes, &serde_json::Value::Object(map).to_string()) {
+        Ok(r) => {
+            assert!(
+                inspect(&r.bytes, ALL).is_ok() || inspect(bytes, ALL).is_err(),
+                "a replacement result no longer inspects"
+            );
+            stats[0] += 1;
+        }
+        Err(_) => stats[1] += 1,
+    }
+}
+
 fn assert_bounded(what: &str) {
     let m = MAX_ALLOC.load(Ordering::Relaxed);
     assert!(
@@ -118,6 +164,7 @@ fn damaged_input_never_panics_or_allocates_hugely() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut cases = 0usize;
     let mut oks = 0usize;
+    let mut replace_stats = [0usize; 3]; // ok, refused/err, no strings
     for (name, orig) in corpus() {
         assert!(run(&orig), "{name}: the pristine file must inspect cleanly");
 
@@ -148,12 +195,22 @@ fn damaged_input_never_panics_or_allocates_hugely() {
             }
             if run(&m) {
                 oks += 1;
+                fuzz_replace(&m, &mut rng, &mut replace_stats);
             }
             cases += 1;
+        }
+        // 3b. Random maps over the pristine file.
+        for _ in 0..200 {
+            fuzz_replace(&orig, &mut rng, &mut replace_stats);
         }
         assert_bounded(&name);
     }
     eprintln!("fuzz: {cases} cases, {oks} random-flip mutants still inspected OK");
+    eprintln!(
+        "fuzz replace: {} ok (every output re-parsed), {} errors/refusals, {} with no strings",
+        replace_stats[0], replace_stats[1], replace_stats[2]
+    );
+    assert!(replace_stats[0] > 500, "too few successful replacements");
     assert!(cases > 5000);
     assert_bounded("fuzz corpus");
 
