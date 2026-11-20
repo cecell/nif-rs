@@ -4,8 +4,10 @@
 
 use std::path::PathBuf;
 
-use nif_header::NifFile;
-use nif_header::collision::{compressed_mesh_census, decode_rigid_body};
+use nif_header::collision::{
+    Aabb, FrameNode, compressed_mesh_census, decode_rigid_body, decode_with, world_matrices,
+};
+use nif_header::{NifBlock, NifFile};
 
 fn loose_meshes() -> Option<Vec<PathBuf>> {
     let data = std::env::var("SKYRIM_DATA_PATH").ok()?;
@@ -26,6 +28,121 @@ fn loose_meshes() -> Option<Vec<PathBuf>> {
     }
     files.sort();
     Some(files)
+}
+
+fn overlap_ratio(a: &Aabb, b: &Aabb) -> f32 {
+    // Volume of a ∩ b over volume of a (axes with ~zero extent count as 1).
+    let mut r = 1.0f32;
+    for k in 0..3 {
+        let ext = a.max[k] - a.min[k];
+        let inter = (a.max[k].min(b.max[k]) - a.min[k].max(b.min[k])).max(0.0);
+        r *= if ext > 1e-3 {
+            inter / ext
+        } else if a.min[k] >= b.min[k] - 1.0 && a.max[k] <= b.max[k] + 1.0 {
+            1.0
+        } else {
+            0.0
+        };
+    }
+    r
+}
+
+/// Owner vs target (review of nif-ffi Batch B, 2026-11-20). For every
+/// collision object whose owner node (the `NiAVObject` whose collision ref
+/// names it) differs from its own `Target` pointer, place the collision both
+/// ways and measure which placement lands inside the visible (unskinned)
+/// geometry. Prints the tally; asserts the owner wins wherever the two
+/// placements differ materially, which is what `decode` relies on.
+#[test]
+#[ignore = "reads the live Skyrim Data folder (SKYRIM_DATA_PATH)"]
+fn owner_vs_target_placement_against_visible_geometry() {
+    let Some(files) = loose_meshes() else {
+        eprintln!("SKIP: SKYRIM_DATA_PATH not set");
+        return;
+    };
+    let (mut objects, mut mismatched, mut same_place) = (0usize, 0usize, 0usize);
+    let (mut owner_wins, mut target_wins, mut ties, mut no_visual) = (0usize, 0usize, 0, 0);
+    let mut target_examples = Vec::new();
+    let mut owner_examples = Vec::new();
+    for p in &files {
+        let Ok(bytes) = std::fs::read(p) else {
+            continue;
+        };
+        let Ok(nif) = NifFile::from_bytes(&bytes, "") else {
+            continue;
+        };
+        let by_owner = decode_with(&nif, FrameNode::Owner);
+        objects += by_owner.objects.len();
+        if !by_owner
+            .objects
+            .iter()
+            .any(|o| o.owner_matches_target == Some(false))
+        {
+            continue;
+        }
+        let by_target = decode_with(&nif, FrameNode::Target);
+        let world = world_matrices(&nif);
+        let mut visual = Aabb::empty();
+        for (i, b) in nif.blocks.iter().enumerate() {
+            let NifBlock::Shape(s) = b else { continue };
+            if s.skin_ref >= 0 {
+                continue;
+            }
+            let m = glam::Mat4::from_cols_array(&world[i]);
+            for v in &s.verts {
+                visual.extend(m.transform_point3(glam::Vec3::from(*v)).to_array());
+            }
+        }
+        for (o, t) in by_owner.objects.iter().zip(&by_target.objects) {
+            if o.owner_matches_target != Some(false) {
+                continue;
+            }
+            mismatched += 1;
+            let (ao, at) = (Aabb::of_tris(&o.tris), Aabb::of_tris(&t.tris));
+            if ao.is_empty() || ao.max_face_delta(&at) < 0.5 {
+                same_place += 1;
+                continue;
+            }
+            if visual.is_empty() {
+                no_visual += 1;
+                continue;
+            }
+            let (ro, rt) = (overlap_ratio(&ao, &visual), overlap_ratio(&at, &visual));
+            let line = format!(
+                "{} obj #{} owner #{:?} target #{:?}: inside-visual owner {ro:.2} target {rt:.2}",
+                p.display(),
+                o.block,
+                o.owner,
+                o.target
+            );
+            if (ro - rt).abs() < 0.05 {
+                ties += 1;
+            } else if ro > rt {
+                owner_wins += 1;
+                if owner_examples.len() < 8 {
+                    owner_examples.push(line);
+                }
+            } else {
+                target_wins += 1;
+                if target_examples.len() < 20 {
+                    target_examples.push(line);
+                }
+            }
+        }
+    }
+    eprintln!(
+        "{objects} collision objects, owner != target {mismatched}: same placement either way {same_place}, \
+         differ: owner fits the visible mesh better {owner_wins}, target better {target_wins}, \
+         tie {ties}, no unskinned visual {no_visual}"
+    );
+    for l in owner_examples.iter().chain(&target_examples) {
+        eprintln!("  {l}");
+    }
+    assert!(mismatched > 0, "no owner/target mismatch found at all");
+    assert!(
+        owner_wins > target_wins,
+        "the target placement fits the visible geometry better than the owner"
+    );
 }
 
 /// The layout proof moved here from `occ_probe` / occluder-solver: every
