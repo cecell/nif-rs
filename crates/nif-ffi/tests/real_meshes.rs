@@ -509,7 +509,8 @@ fn real_values_plausibility() {
                 ExtraDataPayload::FurnitureMarker { positions } => {
                     for q in positions {
                         headings += 1;
-                        if !(q.heading.abs() <= 2.0 * std::f32::consts::PI + 1e-3) {
+                        let in_range = q.heading.abs() <= 2.0 * std::f32::consts::PI + 1e-3;
+                        if !in_range {
                             heading_out_of_range += 1;
                             eprintln!("HEADING {} {}: {}", p.display(), b.block, q.heading);
                         }
