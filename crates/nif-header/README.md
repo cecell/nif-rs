@@ -19,8 +19,9 @@ for shape in nif.shapes() {
 # Ok::<(), nif_header::NifError>(())
 ```
 
-Supported NIF header flavours: Skyrim LE (`user_version_2 = 100`) and
-Skyrim SE (`user_version_2 = 130`).
+Supported NIF header flavours: Skyrim LE (`user_version_2 = 83`) and
+Skyrim SE (`user_version_2 = 100`). (`130` is Fallout 4; corrected 2026-11-19,
+the old text had LE=100 / SE=130.)
 
 The crate name `nif-header` is a historical misnomer — the crate now
 decodes full block bodies, not just headers. Renaming would ripple

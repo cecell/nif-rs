@@ -34,6 +34,33 @@ pub(crate) struct Header {
     pub data_start: u64,
 }
 
+/// Windows-1252 code points for bytes 0x80..=0x9F (the five bytes 1252 leaves
+/// undefined map to the C1 control of the same value, as WHATWG does).
+const CP1252_80_9F: [char; 32] = [
+    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+];
+
+/// Decode a NIF string: as UTF-8 when the bytes are valid UTF-8, otherwise as
+/// Windows-1252 (Bethesda's tools write the ANSI code page). Every byte maps
+/// to a character, so nothing becomes U+FFFD and the original bytes can be
+/// recovered by applying the same rule in reverse. (Until 2026-11-20 this was
+/// `from_utf8_lossy`, which turned every non-UTF-8 byte into U+FFFD.)
+pub fn decode_nif_string(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => bytes
+            .iter()
+            .map(|&b| match b {
+                0x80..=0x9F => CP1252_80_9F[(b - 0x80) as usize],
+                _ => b as char,
+            })
+            .collect(),
+    }
+}
+
 /// Read the export header up to (and consuming) the first `\n` byte.
 fn read_export_header<R: Read>(r: &mut R) -> Result<String> {
     let mut bytes = Vec::with_capacity(64);
@@ -62,6 +89,35 @@ fn read_short_string<R: Read>(r: &mut R) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Bytes left between the current position and the end of the stream.
+fn stream_remaining<R: Seek>(r: &mut R) -> Result<u64> {
+    let pos = r.stream_position()?;
+    let end = r.seek(SeekFrom::End(0))?;
+    r.seek(SeekFrom::Start(pos))?;
+    Ok(end.saturating_sub(pos))
+}
+
+/// Reject a file-declared element count whose minimum encoded size cannot fit
+/// in what is left of the stream. Runs BEFORE any allocation sized by `count`.
+fn check_count<R: Seek>(r: &mut R, what: &str, count: u64, min_elem_size: u64) -> Result<()> {
+    let remaining = stream_remaining(r)?;
+    if count.saturating_mul(min_elem_size) > remaining {
+        return Err(NifError::InvalidFormat {
+            reason: format!(
+                "{what} count {count} (x{min_elem_size} bytes) exceeds the {remaining} bytes left"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Read `len` bytes after checking they exist (no allocation sized by an
+/// unchecked file value).
+fn read_checked_bytes<R: Read + Seek>(r: &mut R, what: &str, len: usize) -> Result<Vec<u8>> {
+    check_count(r, what, len as u64, 1)?;
+    Ok(r.read_bytes(len)?)
+}
+
 /// Parse everything from the start of the stream up to the first block body.
 pub(crate) fn parse_header<R: Read + Seek>(r: &mut R) -> Result<Header> {
     let export = read_export_header(r)?;
@@ -77,10 +133,10 @@ pub(crate) fn parse_header<R: Read + Seek>(r: &mut R) -> Result<Header> {
     let num_blocks = r.read_u32_le()? as usize;
     let user_version_2 = r.read_u32_le()?;
 
-    // Skyrim LE=100, SSE=130. Accept any NIF whose header self-reports a
-    // 20.x version — if the format were unreadable, block parsing would
-    // fall through to Other and callers would still get something sane.
-    // A stricter check is only applied for obvious garbage.
+    // Skyrim LE = bsver 83, SE = bsver 100 (130 = Fallout 4). This parser
+    // accepts any non-zero version and leaves the LE/SE/other verdict to
+    // `compat::check_compat`; consumers that need a supported-format gate
+    // (nif-ffi) apply it themselves.
     if version == 0 {
         return Err(NifError::UnsupportedVersion {
             version,
@@ -104,11 +160,12 @@ pub(crate) fn parse_header<R: Read + Seek>(r: &mut R) -> Result<Header> {
     let mut block_types = Vec::with_capacity(num_block_types);
     for _ in 0..num_block_types {
         let tl = r.read_u32_le()? as usize;
-        let bytes = r.read_bytes(tl)?;
-        block_types.push(String::from_utf8_lossy(&bytes).into_owned());
+        let bytes = read_checked_bytes(r, "block type name length", tl)?;
+        block_types.push(decode_nif_string(&bytes));
     }
 
-    // Per-block type indices
+    // Per-block type indices (u16) + sizes (u32): 6 bytes per block.
+    check_count(r, "block", num_blocks as u64, 6)?;
     let mut block_type_indices = Vec::with_capacity(num_blocks);
     for _ in 0..num_blocks {
         block_type_indices.push(r.read_u16_le()?);
@@ -123,16 +180,18 @@ pub(crate) fn parse_header<R: Read + Seek>(r: &mut R) -> Result<Header> {
     // String table
     let num_strings = r.read_u32_le()? as usize;
     let _max_str_len = r.read_u32_le()?;
+    check_count(r, "string", num_strings as u64, 4)?;
     let mut strings = Vec::with_capacity(num_strings);
     for _ in 0..num_strings {
         let sl = r.read_u32_le()? as usize;
-        let bytes = r.read_bytes(sl)?;
-        strings.push(String::from_utf8_lossy(&bytes).into_owned());
+        let bytes = read_checked_bytes(r, "string length", sl)?;
+        strings.push(decode_nif_string(&bytes));
     }
 
     // Groups
     let num_groups = r.read_u32_le()?;
     if num_groups > 0 {
+        check_count(r, "group", num_groups as u64, 4)?;
         r.skip_bytes(num_groups as u64 * 4)?;
     }
 
@@ -367,9 +426,9 @@ pub(crate) fn parse_block(
         return parse_skin_data(raw).map(NifBlock::SkinData);
     }
     if type_name == "NiSkinPartition" {
-        // Oldrim (bs_version < 100) uses a different partition layout the
+        // Skyrim LE (bs_version 83) uses a different partition layout the
         // Python reference refused to decode — mirror that by storing the
-        // raw bytes.
+        // raw bytes. SE (100) and later take the packed global-vertex layout.
         if bs_version >= 100 {
             return parse_skin_partition(raw).map(NifBlock::SkinPartition);
         }
@@ -378,6 +437,17 @@ pub(crate) fn parse_block(
         block_type: type_name.to_string(),
         raw: raw.to_vec(),
     })
+}
+
+/// Node / shape block types whose body starts with `NiObjectNET` (name index
+/// at offset 0). Excludes the bare `NiTriShapeData` / `NiTriStripsData` holders.
+pub(crate) fn has_net_name(t: &str) -> bool {
+    is_node_type(t)
+        || is_shape_type(t)
+        || matches!(
+            t,
+            "NiTriShape" | "NiTriStrips" | "NiParticleSystem" | "BSStripParticleSystem"
+        )
 }
 
 fn is_node_type(t: &str) -> bool {
@@ -418,6 +488,7 @@ fn parse_node(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifNode
     let name = parse_niobject_net(&mut r, strings)?;
     let (flags, translation, rotation, scale) = parse_niavobject(&mut r)?;
     let num_children = r.read_u32_le()? as usize;
+    r.need(num_children.saturating_mul(4))?;
     let mut children = Vec::with_capacity(num_children);
     for _ in 0..num_children {
         children.push(r.read_i32_le()?);
@@ -529,7 +600,9 @@ fn parse_shape(
     // render defect: the eyeball's iris/pupil UV read as noise).
     let has_eye_data = vf & 0x100 != 0;
 
-    // SSE (bs_version >= 130) uses u32 for num_tris; LE uses u16.
+    // bs_version >= 130 is Fallout 4 (u32 num_tris); both Skyrim LE (83) and SE
+    // (100) use u16, so for Skyrim this branch is never taken (nif.xml
+    // BSTriShape "Num Triangles": uint #BS_GTE_130#, ushort #BS_LT_130#).
     let num_tris = if bs_version >= 130 {
         r.read_u32_le()? as usize
     } else {
@@ -978,10 +1051,14 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
         }
     }
     let mut r = Br::new(raw);
-    let name_idx = r.read_i32_le()?;
-    let name = resolve_string(strings, name_idx);
-    // extra-data ref + unknown + controller ref (3 × i32 = 12 bytes)
-    r.advance(12)?;
+    // nif.xml NiObjectNET for a BSLightingShaderProperty at bsver 83..=130:
+    // `Shader Type` (u32, BSLightingShaderType) comes FIRST, then `Name`
+    // (string index), `Num Extra Data List` + refs, `Controller`. Until
+    // 2026-11-20 this read the shader type as the name index and skipped a
+    // fixed 12 bytes, so `name` was strings[shader_type] and every field below
+    // was misaligned whenever the shader had extra-data refs.
+    let shader_type = r.read_u32_le()?;
+    let name = parse_niobject_net(&mut r, strings)?;
 
     // Shader flags 1 & 2
     let sf1 = r.read_u32_le()?;
@@ -1000,14 +1077,16 @@ fn parse_shader(type_name: &str, raw: &[u8], strings: &[String]) -> Result<NifSh
     // Python reference this was ported from had a phantom `shader_type` read here
     // that misaligned every field by 4 bytes: it corrupted glossiness (read 1.0
     // instead of e.g. 80/720), specular colour (read the strength into blue →
-    // WineBottle01B [1,1,1]→[1,1,3]) and strength). The SSE `BSLightingShaderProperty`
-    // body has NO shader-type field at this offset; the true order right after the
-    // texture-set ref is:
+    // WineBottle01B [1,1,1]→[1,1,3]) and strength). The shader type is NOT here:
+    // it is the first u32 of the body (read above). The true order right after
+    // the texture-set ref is:
     //   emissive_color(3f) · emissive_mult(f) · texture_clamp(u32) · alpha(f) ·
     //   refraction_strength(f) · glossiness(f) · specular_color(3f) ·
     //   specular_strength(f) · lighting_effect_1(f) · lighting_effect_2(f) ·
-    //   [environment_map_scale(f) — present only when env-mapping is active].
-    let shader_type: u32 = 0; // not reliably decodable here; see field doc.
+    //   [type-specific tail, nif.xml: env map scale iff type 1, tint iff 5/6, ...].
+    // The tail is still decoded by the older heuristics below (unchanged
+    // 2026-11-20 so rendering does not move); `shader_type` is now available
+    // to replace them.
     let mut emissive_color: Vec3 = [0.0, 0.0, 0.0];
     let mut emissive_mult: f32 = 1.0;
     let mut glossiness: f32 = 80.0;
@@ -1282,15 +1361,14 @@ fn scan_source_texture(raw: &[u8]) -> Option<String> {
 fn parse_texture_set(raw: &[u8]) -> Result<NifTextureSetBlock> {
     let mut r = Br::new(raw);
     let num_textures = r.read_u32_le()? as usize;
+    r.need(num_textures.saturating_mul(4))?; // each slot has >= a 4-byte length
     let mut textures = Vec::with_capacity(num_textures);
     for _ in 0..num_textures {
         let slen = r.read_u32_le()? as usize;
         r.need(slen)?;
         let bytes = &r.data[r.pos..r.pos + slen];
         r.pos += slen;
-        let text = String::from_utf8_lossy(bytes)
-            .trim_end_matches('\0')
-            .to_string();
+        let text = decode_nif_string(bytes).trim_end_matches('\0').to_string();
         textures.push(text);
     }
     Ok(NifTextureSetBlock { textures })
@@ -1302,6 +1380,7 @@ fn parse_skin_instance(type_name: &str, raw: &[u8]) -> Result<NifSkinInstanceBlo
     let skin_partition_ref = r.read_i32_le()?;
     let skeleton_root_ref = r.read_i32_le()?;
     let num_bones = r.read_u32_le()? as usize;
+    r.need(num_bones.saturating_mul(4))?;
     let mut bone_refs = Vec::with_capacity(num_bones);
     for _ in 0..num_bones {
         bone_refs.push(r.read_i32_le()?);
@@ -1315,6 +1394,45 @@ fn parse_skin_instance(type_name: &str, raw: &[u8]) -> Result<NifSkinInstanceBlo
         skeleton_root_ref,
         bone_refs,
     })
+}
+
+/// Decode the `BSDismemberSkinInstance` tail: after the `NiSkinInstance` fields
+/// (data, partition, skeleton root refs, `Num Bones` + bone refs) comes
+/// `Num Partitions` (u32) and then per partition `Part Flag` (u16) +
+/// `Body Part` (u16) (nif.xml `BodyPartList`). Returns `(part_flag, body_part)`.
+pub(crate) fn parse_dismember_parts(raw: &[u8]) -> Result<Vec<(u16, u16)>> {
+    let mut r = Br::new(raw);
+    r.advance(12)?; // data, skin partition, skeleton root
+    let num_bones = r.read_u32_le()? as usize;
+    r.advance(num_bones.saturating_mul(4))?;
+    let n = r.read_u32_le()? as usize;
+    r.need(n.saturating_mul(4))?;
+    let mut parts = Vec::with_capacity(n);
+    for _ in 0..n {
+        let flag = r.read_u16_le()?;
+        let part = r.read_u16_le()?;
+        parts.push((flag, part));
+    }
+    Ok(parts)
+}
+
+/// Name string-table index of a block whose body starts with `NiObjectNET`
+/// (node, shape, effect shader, ...): the i32 at offset 0.
+pub(crate) fn peek_name_index(raw: &[u8]) -> Option<i32> {
+    raw.get(0..4)
+        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// `BSLightingShaderProperty` begins with the Skyrim `Shader Type` (u32,
+/// nif.xml `NiObjectNET`, `BS_GTE_SKY && NI_BS_LTE_FO4`) and only then the
+/// `Name` string index. Returns `(shader_type, name_index)`.
+pub(crate) fn peek_lighting_shader_ident(raw: &[u8]) -> Option<(u32, i32)> {
+    if raw.len() < 8 {
+        return None;
+    }
+    let t = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let n = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    Some((t, n))
 }
 
 fn read_skin_transform(r: &mut Br<'_>) -> Result<SkinTransform> {
@@ -1337,6 +1455,8 @@ fn parse_skin_data(raw: &[u8]) -> Result<NifSkinDataBlock> {
     let overall = read_skin_transform(&mut r)?;
     let num_bones = r.read_u32_le()? as usize;
     let has_vertex_weights = r.read_u8()?;
+    // Each bone: transform (52) + bounding sphere (16) + u16 vertex count (2).
+    r.need(num_bones.saturating_mul(70))?;
 
     let mut bone_transforms = Vec::with_capacity(num_bones);
     for _ in 0..num_bones {
@@ -1354,6 +1474,37 @@ fn parse_skin_data(raw: &[u8]) -> Result<NifSkinDataBlock> {
         overall_transform: overall,
         bone_transforms,
     })
+}
+
+/// For each bone, its `(vertex index, weight)` list.
+pub(crate) type PerBoneWeights = Vec<Vec<(u16, f32)>>;
+
+/// Per-bone vertex weights of a `NiSkinData` (nif.xml `BoneData.Vertex
+/// Weights`, present when `Has Vertex Weights`): for bone j, its
+/// `(vertex index, weight)` list. `Ok(None)` when the block has none (SE
+/// keeps weights per vertex in the shape / partition instead).
+pub(crate) fn parse_skin_data_weights(raw: &[u8]) -> Result<Option<PerBoneWeights>> {
+    let mut r = Br::new(raw);
+    r.advance(52)?; // overall transform
+    let num_bones = r.read_u32_le()? as usize;
+    if r.read_u8()? == 0 {
+        return Ok(None);
+    }
+    r.need(num_bones.saturating_mul(70))?;
+    let mut out = Vec::with_capacity(num_bones);
+    for _ in 0..num_bones {
+        r.advance(52 + 16)?; // transform + bounding sphere
+        let n = r.read_u16_le()? as usize;
+        r.need(n * 6)?;
+        let mut w = Vec::with_capacity(n);
+        for _ in 0..n {
+            let vi = r.read_u16_le()?;
+            let wt = r.read_f32_le()?;
+            w.push((vi, wt));
+        }
+        out.push(w);
+    }
+    Ok(Some(out))
 }
 
 fn parse_skin_partition(raw: &[u8]) -> Result<NifSkinPartitionBlock> {
@@ -1390,6 +1541,18 @@ fn parse_skin_partition(raw: &[u8]) -> Result<NifSkinPartitionBlock> {
 
     if gdata_size > 0 && gvert_size > 0 {
         let num_gverts = gdata_size / gvert_size;
+        // Check the declared block fits BEFORE any allocation sized by it, and
+        // refuse an implausible vertex count (SSE shapes index with u16).
+        if r.pos.saturating_add(gdata_size) > raw.len() {
+            return Err(NifError::InvalidFormat {
+                reason: "skin-partition global vertex data extends past block".into(),
+            });
+        }
+        if num_gverts > 0x2_0000 {
+            return Err(NifError::InvalidFormat {
+                reason: format!("skin-partition vertex count {num_gverts} is implausible"),
+            });
+        }
         if has_sp_vert {
             sp_verts = Some(Vec::with_capacity(num_gverts));
         }
@@ -1626,7 +1789,7 @@ pub(crate) fn read_block_bodies<R: Read + Seek>(
     r.seek(SeekFrom::Start(header.data_start))?;
     let mut bodies = Vec::with_capacity(header.block_sizes.len());
     for &size in &header.block_sizes {
-        let bytes = r.read_bytes(size as usize)?;
+        let bytes = read_checked_bytes(r, "block body size", size as usize)?;
         bodies.push(bytes);
     }
     Ok(bodies)
@@ -2151,5 +2314,60 @@ mod avobject_flags_tests {
         raw.extend_from_slice(&(-1i32).to_le_bytes()); // Alpha ref
         let shape = parse_ni_tri_shape("NiTriShape", &raw, &[]).expect("parses");
         assert!(is_hidden_flag(shape.flags));
+    }
+}
+
+#[cfg(test)]
+mod shader_head_and_string_tests {
+    use super::{decode_nif_string, parse_shader};
+
+    /// nif.xml NiObjectNET for BSLightingShaderProperty: Shader Type (u32),
+    /// Name, Num Extra Data List + refs, Controller; then SF1, SF2, UV offset,
+    /// UV scale, Texture Set.
+    fn body(shader_type: u32, name: i32, extra: &[i32], texset: i32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&shader_type.to_le_bytes());
+        b.extend_from_slice(&name.to_le_bytes());
+        b.extend_from_slice(&(extra.len() as u32).to_le_bytes());
+        for x in extra {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // controller
+        b.extend_from_slice(&0x8240_0301u32.to_le_bytes()); // SF1
+        b.extend_from_slice(&0x8021u32.to_le_bytes()); // SF2
+        for c in [0.0f32, 0.0, 1.0, 1.0] {
+            b.extend_from_slice(&c.to_le_bytes());
+        }
+        b.extend_from_slice(&texset.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn shader_type_precedes_name_with_and_without_extra_data() {
+        let strings: Vec<String> = ["zero", "one", "two", "HairMat"].map(String::from).into();
+        for extra in [&[][..], &[9, 10][..]] {
+            let s = parse_shader("BSLightingShaderProperty", &body(1, 3, extra, 7), &strings)
+                .expect("parses");
+            // Old decode: name = strings[shader_type] = "one", fields shifted.
+            assert_eq!(s.name, "HairMat", "extra {extra:?}");
+            assert_eq!(s.shader_type, 1);
+            assert_eq!(s.shader_flags_1, 0x8240_0301);
+            assert_eq!(s.texture_set_ref, 7);
+            assert_eq!(s.uv_scale, [1.0, 1.0]);
+        }
+    }
+
+    #[test]
+    fn strings_are_utf8_else_windows_1252() {
+        assert_eq!(decode_nif_string(b"plain\\path.dds"), "plain\\path.dds");
+        assert_eq!(decode_nif_string("naïve".as_bytes()), "naïve");
+        assert_eq!(
+            decode_nif_string(b"caf\xE9 \x80 \x81 \x9F"),
+            "caf\u{e9} \u{20ac} \u{81} \u{178}"
+        );
+        // Every byte maps to exactly one char: nothing is lost.
+        let all: Vec<u8> = (0x80..=0xFFu8).collect();
+        assert_eq!(decode_nif_string(&all).chars().count(), all.len());
+        assert!(!decode_nif_string(&all).contains('\u{FFFD}'));
     }
 }

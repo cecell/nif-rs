@@ -9,12 +9,13 @@
 //!
 //!    | Engine | version       | user_version | user_version_2 |
 //!    |--------|---------------|--------------|----------------|
-//!    | LE     | `0x14020007`  | 12           | 83 .. 100      |
-//!    | SSE    | `0x14020007`  | 12           | 130 .. 139     |
+//!    | LE     | `0x14020007`  | 12           | 83             |
+//!    | SSE    | `0x14020007`  | 12           | 100            |
 //!
-//!    (The narrow `user_version_2` ranges accommodate the various
-//!    NifSkope / 3ds Max exporter sub-versions seen in the wild. SSE
-//!    universally uses `>= 130`; LE stops at 100.)
+//!    (niftools nif.xml: Skyrim LE = bsver 83, Skyrim SE = bsver 100,
+//!    Fallout 4 = 130. Anything else classifies as `Unknown`. Before
+//!    2026-11-19 this table said LE = 83..=100 and SSE >= 130, which labelled
+//!    every real SE mesh "LE" and Fallout 4 meshes "SSE".)
 //!
 //! 2. **`loadable_le` / `loadable_sse`** — walk every block-type string
 //!    declared in the NIF's block-type table and check it against the
@@ -34,9 +35,9 @@ use crate::NifFile;
 /// Which Skyrim engine a NIF appears to have been authored for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NifEngine {
-    /// Skyrim Legendary Edition (`user_version_2 = 83..=100`).
+    /// Skyrim Legendary Edition (`user_version_2 == 83`).
     Le,
-    /// Skyrim Special Edition (`user_version_2 >= 130`).
+    /// Skyrim Special Edition (`user_version_2 == 100`).
     Sse,
     /// Header triple did not match any known Skyrim variant.
     Unknown,
@@ -174,19 +175,21 @@ pub fn format_version(version: u32) -> String {
     format!("{a}.{b}.{c}.{d}")
 }
 
+/// BS version (`user_version_2`) of Skyrim LE (niftools nif.xml `#BS_SKY#`).
+pub const BS_VERSION_SKYRIM_LE: u32 = 83;
+/// BS version (`user_version_2`) of Skyrim SE (niftools nif.xml `#BS_SSE#`).
+pub const BS_VERSION_SKYRIM_SE: u32 = 100;
+
 fn classify_engine(version: u32, user_version: u32, user_version_2: u32) -> NifEngine {
     // Both Skyrim variants share version 20.2.0.7 / user_version 12. The
-    // single discriminator is user_version_2 (a.k.a. bs_version).
+    // single discriminator is user_version_2 (a.k.a. bs_version): exactly 83
+    // for LE and exactly 100 for SE (niftools nif.xml). 130 is Fallout 4 and
+    // is NOT a Skyrim engine, so it falls through to Unknown.
     if version == 0x14020007 && user_version == 12 {
-        // SSE shipped with bs_version=100 originally but every released
-        // build is >= 130; treat 130+ as SSE.
-        if user_version_2 >= 130 {
-            return NifEngine::Sse;
-        }
-        // LE NIFs come in with bs_version anywhere from 83 to 100
-        // depending on exporter; treat 83..=100 as LE.
-        if (83..=100).contains(&user_version_2) {
-            return NifEngine::Le;
+        match user_version_2 {
+            BS_VERSION_SKYRIM_LE => return NifEngine::Le,
+            BS_VERSION_SKYRIM_SE => return NifEngine::Sse,
+            _ => {}
         }
     }
     NifEngine::Unknown
@@ -197,8 +200,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classify_le_100() {
-        assert_eq!(classify_engine(0x14020007, 12, 100), NifEngine::Le);
+    fn classify_se_100() {
+        assert_eq!(classify_engine(0x14020007, 12, 100), NifEngine::Sse);
     }
 
     #[test]
@@ -207,23 +210,24 @@ mod tests {
     }
 
     #[test]
-    fn classify_sse_130() {
-        assert_eq!(classify_engine(0x14020007, 12, 130), NifEngine::Sse);
+    fn classify_fallout4_130_is_not_skyrim() {
+        assert_eq!(classify_engine(0x14020007, 12, 130), NifEngine::Unknown);
     }
 
     #[test]
-    fn classify_sse_higher() {
-        assert_eq!(classify_engine(0x14020007, 12, 139), NifEngine::Sse);
+    fn classify_in_between_is_unknown() {
+        assert_eq!(classify_engine(0x14020007, 12, 90), NifEngine::Unknown);
+        assert_eq!(classify_engine(0x14020007, 12, 34), NifEngine::Unknown);
     }
 
     #[test]
     fn classify_unknown_version() {
-        assert_eq!(classify_engine(0x14000000, 12, 130), NifEngine::Unknown);
+        assert_eq!(classify_engine(0x14000000, 12, 100), NifEngine::Unknown);
     }
 
     #[test]
     fn classify_unknown_user_version() {
-        assert_eq!(classify_engine(0x14020007, 11, 130), NifEngine::Unknown);
+        assert_eq!(classify_engine(0x14020007, 11, 100), NifEngine::Unknown);
     }
 
     #[test]
