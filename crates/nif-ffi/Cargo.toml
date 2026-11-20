@@ -11,3 +11,7 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 nif-header = { path = "../nif-header" }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+# Read-only: the ignored FaceGen sweep reads vanilla meshes out of the BSAs.
+bsa-reader = { path = "../bsa-reader" }
