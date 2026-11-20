@@ -6,8 +6,8 @@ Contract: `include/nif_api.h` (hand-written, committed) + the exports in
 
 Batch A = `nif_inspect`, `nif_free`, `nif_version`. Batch B (version 1.1.0)
 adds the `EXTRA_DATA` and `COLLISION` sections (flag bits 0x20 / 0x40).
-`nif_replace_strings` is Batch C (return code 7 `NIF_ERR_REFUSED` and the
-allocator are already designed for it).
+Batch C (version 1.2.0) adds `nif_replace_strings` (see below) and return codes
+8 `NIF_ERR_NOT_REPRESENTABLE` and 9 `NIF_ERR_INVALID_MAP`.
 
 ## Build and link
 
@@ -59,8 +59,10 @@ Native libraries to link: see `nif_api.h`.
   byte mapping to one character (the five bytes 1252 leaves undefined map to
   U+0081, U+008D, U+008F, U+0090, U+009D). Never U+FFFD, so the original bytes
   are recoverable by the same rule. The JSON is always valid UTF-8.
-  (The effect shader `source_texture` is only reported when it is printable
-  ASCII: `nif-header` uses that test to recognise the field.)
+  (In TEXTURES the effect shader's `source_texture` is only reported when it
+  is printable ASCII: `nif-header` uses that test to recognise the field. The
+  STRINGS section also lists it, from the structural walk, when that walk
+  verifies and the decoder did not read it.)
 
 ## JSON (stable key names)
 
@@ -162,11 +164,16 @@ Array, one entry per shape in file (block index) order, no de-duplication:
 
 `field`: `name` (node / shape / shader / extra-data block, with its
 string-table index), `textures[N]` (texture set slot N, inline, index null),
-`source_texture` (effect shader, inline), `string_data` (`NiStringExtraData`
+`source_texture` (effect shader or `BSSkyShaderProperty`, inline),
+`greyscale_texture` (effect shader, inline), `string_data` (`NiStringExtraData`
 value, index), `behavior_graph_file` (`BSBehaviorGraphExtraData`, index),
-`strings[N]` (`NiStringsExtraData`, inline, index null), `text_keys[N]`
-(`NiTextKeyExtraData` key N's text, index), `bone_lod[N].name`
+`strings[N]` (`NiStringsExtraData`, inline, index null), `objects[N].name`
+(`NiDefaultAVObjectPalette` object N's name, inline -- a copy of a node name),
+`text_keys[N]` (`NiTextKeyExtraData` key N's text, index), `bone_lod[N].name`
 (`BSBoneLODExtraData` bone name, index). Controller names are not listed.
+Every inline string `nif_replace_strings` can rewrite is listed, empty ones
+included (1.2.0 added `greyscale_texture`, the sky shader texture,
+`objects[N].name`, and an effect `source_texture` the decoder could not read).
 
 ### `skin`
 
@@ -347,9 +354,118 @@ Decisions:
    dropped, with a line in `unsupported`), 4,096 vertices per convex hull,
    4,096 shape visits per object and 50,000 per file.
 
+## `nif_replace_strings`
+
+```c
+int nif_replace_strings(const uint8_t* buf, size_t len, const char* map_json,
+                        uint8_t** out_buf, size_t* out_len,
+                        char** out_report_json, char** err);
+```
+
+For ESLification: rename the FormID / plugin folder inside FaceGen tint paths
+and similar, without disturbing any other byte.
+
+1. **Map.** `map_json` is `{"old string": "new string", ...}` (UTF-8). Match =
+   the WHOLE string equals an old string, **ignoring ASCII case** (A-Z only;
+   non-ASCII characters must match exactly). The replacement keeps the NEW
+   string's case. No substring matching. Rejected (`NIF_ERR_INVALID_MAP`): not
+   an object of strings, an empty old string, a NUL in a new string, two old
+   strings that differ only in ASCII case but map to different values, over 16 MiB.
+2. **What is replaceable** = the locations `nif_inspect`'s `strings` section
+   lists as rewritable: every **header string table** entry (so every `name`,
+   `string_data`, `behavior_graph_file`, `text_keys[N]`, `bone_lod[N].name`
+   field, which only reference the table, change with it; entries nothing
+   references are replaced too) and the **SizedStrings inside block bodies**:
+   `textures[N]` (BSShaderTextureSet), `source_texture` + `greyscale_texture`
+   (BSEffectShaderProperty), `source_texture` (BSSkyShaderProperty), `strings[N]`
+   (NiStringsExtraData), `objects[N].name` (NiDefaultAVObjectPalette, so a renamed
+   node keeps its animation-palette entry). This is every `SizedString` field
+   nif.xml allows in a 20.2.0.7 bs 83/100 file except `NiStringPalette` and the
+   Fallout-era `SkyShaderProperty` / `TallGrassShaderProperty`, which are never
+   rewritten. Each of those block types is walked field by field per nif.xml and
+   must end exactly at its declared size; one that does not is not touched, is
+   listed in `skipped_blocks`, and any of its strings the decoders report that a
+   map entry matches appears in `refused` (so does an effect-shader source
+   texture the decoder only recovered by its heuristic scan). Check
+   `skipped_blocks`: a string inside such a block cannot be matched, so a
+   match there is invisible. (Measured on vanilla data: see Tests.)
+3. **Output.** Every byte outside the changed strings is identical. Rewritten:
+   each changed string's `u32` length prefix and bytes; for a header string the
+   entry only (the table count is unchanged); the block-size table entry of
+   every block whose inline string changed; the header's maximum-string-length
+   field (recomputed to the true maximum when the input's was exact; otherwise
+   the input's value, raised to the longest string if one now exceeds it -- it
+   is never left below the longest string).
+   Trailing NULs of a texture slot are kept. Nothing else moves except by the
+   length deltas. A map that matches nothing, or whose replacements are byte-identical, returns an
+   identical copy with `replaced_count` 0.
+4. **Encoding.** NIF strings are byte strings. ASCII is written as is. A new
+   string with non-ASCII characters is written as UTF-8 when the string it
+   replaces was non-ASCII UTF-8, otherwise as **Windows-1252**;
+   a character with no Windows-1252 byte -> `NIF_ERR_NOT_REPRESENTABLE`, nothing
+   written. Strings that are not replaced keep their original bytes.
+   Non-ASCII matching is exact (only A-Z/a-z fold), so `"Café"` does not match
+   `"CAFÉ"`. **Case collapse:** when strings that differ only in ASCII case
+   (e.g. `...\FaceTint\Skyrim.esm\...` and `...\facetint\skyrim.esm\...`) all
+   match one key, every one becomes the same new string -- that is the
+   replacement as requested, and the game does not care about case in paths,
+   but the inverse map can no longer tell them apart (see 6).
+5. **Refusals** (nothing returned, input untouched): any length that would
+   overflow `u32`, an output over 1 GiB, or replacement bytes totalling over
+   1 GiB before encoding (`NIF_ERR_REFUSED`); a result that
+   does not re-parse; re-inspecting the result does not give the input's
+   `strings` list with exactly the requested changes; the block count, types or
+   sizes differ from the input's except the changed blocks (by exactly the
+   delta); the maximum-length field is not the value of 3 (or is below the
+   longest string); the located / refused / skipped strings differ in number;
+   bytes outside the changed strings, the block-size table and the
+   maximum-length field differ (all `NIF_ERR_REFUSED`, message says which); the
+   input is damaged (`NIF_ERR_PARSE`) or LE/SE-unsupported
+   (`NIF_ERR_UNSUPPORTED_FORMAT`). A replacement whose bytes would READ BACK as
+   different text (Windows-1252 bytes that happen to be valid UTF-8, e.g.
+   `"Ã©"`) is refused by the read-back check.
+6. **Round trip.** `replace(map)` then `replace(inverse map)` returns the
+   original bytes exactly, provided no two strings in the file differ only in
+   ASCII case (one old key would then rewrite both) and the input's
+   maximum-length field was accurate.
+
+### `replace_report`
+
+```
+{ "replaced_count": 0,
+  "replacements": [ { "location": { "kind": "header", "index": 0 }, "old": "", "new": "" },
+                    { "location": { "kind": "block", "block": 0, "block_type": "", "field": "" },
+                      "old": "", "new": "" } ],
+  "refused": [ { "location": { "kind": "block", "block": 0, "block_type": "", "field": "" },
+                 "value": "", "reason": "" } ],
+  "skipped_blocks": [ { "block": 0, "block_type": "", "reason": "" } ],
+  "input_len": 0, "output_len": 0 }
+```
+
+`skipped_blocks` lists every block of an inline-string type whose layout did
+not verify (whether or not the map matched anything in it).
+
+`location.kind` is `header` (with `index` into the header string table) or
+`block` (with `block`, `block_type` and the same `field` label as the `strings`
+section). A header entry is listed once however many blocks reference it.
+`out_report_json` may be NULL. All three out buffers are freed with `nif_free`.
+
 ## Tests
 
 `cargo test -p nif-header -p nif-ffi -p occluder-solver`:
+
+0. `tests/replace.rs` (`nif_replace_strings`): header strings shorter / longer / same
+   length, SizedStrings in texture sets, effect shaders and `NiStringsExtraData` with
+   block-size deltas, case-insensitive match keeping the new case, no-op maps,
+   trailing NULs and Windows-1252 / UTF-8 strings, the heuristic-effect refusal, every
+   refusal code, a damaged-output hook proving the read-back checks fire, replace +
+   inverse byte identity over every synthetic mesh, the C ABI and threads.
+   `tests/fuzz.rs` also feeds random maps to damaged meshes (never a panic; any output
+   re-parses). `#[ignore]`d real sweeps: `real_replace_facegen_sweep` and
+   `real_replace_other_meshes_sweep` in `tests/real_replace.rs` (2026-11-20: 9,473
+   loose FaceGen meshes, 9,415 with a facetint path, 9,419 replacements, 0 errors /
+   refusals, STRINGS changed exactly as expected, round trip byte-identical; 2,000
+   random other meshes: 0 errors, 0 refusals, 0 round-trip failures).
 
 1. `tests/sections.rs`: each section on synthetic NIFs (EXTRA_DATA and COLLISION
    included: every extra-data payload on SE and LE, strings with block + field, owner

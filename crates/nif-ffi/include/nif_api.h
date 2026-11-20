@@ -46,7 +46,7 @@ extern "C" {
 #endif
 
 /* Must equal the string nif_version() returns (a Rust test checks this). */
-#define NIF_API_VERSION "nif-ffi 1.1.0"
+#define NIF_API_VERSION "nif-ffi 1.2.0"
 
 /* ---- return codes ------------------------------------------------------- */
 #define NIF_OK                      0 /* success                                   */
@@ -56,7 +56,9 @@ extern "C" {
 #define NIF_ERR_PANIC               4 /* internal error caught at the boundary (or OOM) */
 #define NIF_ERR_TOO_LARGE           5 /* input > 1 GiB, or > 100000 blocks / strings */
 #define NIF_ERR_UNSUPPORTED_FLAGS   6 /* what_flags has an unknown bit                */
-#define NIF_ERR_REFUSED             7 /* reserved: nif_replace_strings declined to write (Batch C) */
+#define NIF_ERR_REFUSED             7 /* nif_replace_strings declined to write: length overflow, or the result failed its read-back checks */
+#define NIF_ERR_NOT_REPRESENTABLE   8 /* nif_replace_strings: a new string has a character Windows-1252 cannot hold */
+#define NIF_ERR_INVALID_MAP         9 /* nif_replace_strings: map_json is not a {"old":"new",...} object of strings */
 
 /* ---- nif_inspect what_flags --------------------------------------------- */
 #define NIF_WHAT_HEADER     0x01u /* header facts, block types, string table            */
@@ -77,6 +79,38 @@ extern "C" {
  */
 int nif_inspect(const uint8_t* buf, size_t len, uint32_t what_flags,
                 char** out_json, char** err);
+
+/*
+ * Replace whole strings in a NIF.  map_json is a UTF-8 JSON object
+ * {"old string": "new string", ...}.  A string matches when it equals an old
+ * string in full, ignoring ASCII case (non-ASCII characters must match
+ * exactly); the new string is written with ITS OWN case.  No substring matching.
+ * In scope: the header string table (which every name / text key / bone LOD /
+ * extra-data string refers to) and the SizedStrings inside block bodies:
+ * BSShaderTextureSet slots, the BSEffectShaderProperty source texture and
+ * NiStringsExtraData entries -- exactly the locations nif_inspect's STRINGS
+ * section lists.
+ *
+ * Encoding: ASCII is written as is.  Non-ASCII goes out as UTF-8 if the string
+ * it replaces was non-ASCII UTF-8, otherwise as Windows-1252; a character
+ * Windows-1252 cannot hold -> NIF_ERR_NOT_REPRESENTABLE.
+ *
+ * On success *out_buf / *out_len hold the new file (every byte outside the
+ * changed strings identical, except the length fields they force: the string's
+ * u32 length, the block-size table entry of each changed block, and the header
+ * maximum string length) and *out_report_json a JSON report (README.md).  Free
+ * *out_buf and *out_report_json with nif_free().  On failure nothing is
+ * returned and the input is untouched.  NIF_ERR_REFUSED means the library built
+ * a result but would not hand it over because it failed its own checks
+ * (re-parse, same STRINGS list with exactly the requested changes, same block
+ * count / types / sizes except the changed ones).
+ *
+ * out_buf and out_len must not be NULL; out_report_json and err may be NULL.
+ * An empty map or a map matching nothing returns a byte-identical copy.
+ */
+int nif_replace_strings(const uint8_t* buf, size_t len, const char* map_json,
+                        uint8_t** out_buf, size_t* out_len,
+                        char** out_report_json, char** err);
 
 /* Release memory returned by this library.  nif_free(NULL) does nothing. */
 void nif_free(void* p);

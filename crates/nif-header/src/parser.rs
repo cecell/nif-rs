@@ -61,6 +61,28 @@ pub fn decode_nif_string(bytes: &[u8]) -> String {
     }
 }
 
+/// Inverse of [`decode_nif_string`] for a string that is to be WRITTEN: pure
+/// ASCII is written as is; otherwise UTF-8 when `prefer_utf8` (the original
+/// bytes were non-ASCII UTF-8), else Windows-1252. `None` when a character has
+/// no Windows-1252 byte (only possible on the 1252 path).
+pub fn encode_nif_string(text: &str, prefer_utf8: bool) -> Option<Vec<u8>> {
+    if text.is_ascii() || prefer_utf8 {
+        return Some(text.as_bytes().to_vec());
+    }
+    let mut out = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        let cp = c as u32;
+        if cp < 0x80 || (0xA0..=0xFF).contains(&cp) {
+            out.push(cp as u8);
+        } else if let Some(i) = CP1252_80_9F.iter().position(|&x| x == c) {
+            out.push(0x80 + i as u8);
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 /// Read the export header up to (and consuming) the first `\n` byte.
 fn read_export_header<R: Read>(r: &mut R) -> Result<String> {
     let mut bytes = Vec::with_capacity(64);

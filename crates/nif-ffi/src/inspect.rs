@@ -60,8 +60,13 @@ pub mod code {
     pub const TOO_LARGE: i32 = 5;
     /// `what_flags` has unknown or not-yet-implemented bits.
     pub const UNSUPPORTED_FLAGS: i32 = 6;
-    /// Reserved for `nif_replace_strings` (Batch C): refused to write.
+    /// `nif_replace_strings` declined to write (overflow, or the result failed
+    /// its read-back checks).
     pub const REFUSED: i32 = 7;
+    /// `nif_replace_strings`: a replacement has a character Windows-1252 cannot hold.
+    pub const NOT_REPRESENTABLE: i32 = 8;
+    /// `nif_replace_strings`: `map_json` is not a valid old -> new string map.
+    pub const INVALID_MAP: i32 = 9;
 }
 
 /// An error with its ABI return code.
@@ -187,7 +192,7 @@ pub fn inspect(buf: &[u8], what: u32) -> Result<Value, InspectError> {
         out.insert("textures".into(), textures_section(&nif, &extras));
     }
     if what & WHAT_STRINGS != 0 {
-        out.insert("strings".into(), strings_section(&nif, &extras));
+        out.insert("strings".into(), strings_section(&nif, &extras, buf));
     }
     if what & WHAT_SKIN != 0 {
         out.insert("skin".into(), skin_section(&nif, &extras));
@@ -737,7 +742,7 @@ fn textures_section(nif: &NifFile, extras: &NifExtras) -> Value {
 
 // ------------------------------------------------------------------- strings
 
-fn strings_section(nif: &NifFile, extras: &NifExtras) -> Value {
+fn strings_section(nif: &NifFile, extras: &NifExtras, buf: &[u8]) -> Value {
     let header: Vec<Value> = nif
         .strings
         .iter()
@@ -840,6 +845,25 @@ fn strings_section(nif: &NifFile, extras: &NifExtras) -> Value {
                 }
             }
             _ => {}
+        }
+    }
+    // Inline strings the byte-level walk locates that no decoder reports (the
+    // effect shader's greyscale texture, a sky shader's texture, the object
+    // names of an NiDefaultAVObjectPalette, ...). Every string
+    // `nif_replace_strings` can rewrite is listed here.
+    if let Ok(loc) = nif_header::edit::locate(buf) {
+        let have: std::collections::HashSet<(usize, String)> = blocks
+            .iter()
+            .map(|(i, v)| (*i, v["field"].as_str().unwrap_or("").to_string()))
+            .collect();
+        for s in &loc.inline {
+            if !have.contains(&(s.block, s.field.clone())) {
+                blocks.push((
+                    s.block,
+                    json!({ "block": s.block, "block_type": s.block_type, "field": s.field,
+                            "string_index": null, "value": s.text }),
+                ));
+            }
         }
     }
     blocks.sort_by_key(|(i, _)| *i); // stable: keeps field order within a block
