@@ -751,6 +751,87 @@ fn error_estimate_covers_analytic_errors() {
     assert!(worst_ratio > 0.2 / 1.2, "worst ratio {worst_ratio}");
 }
 
+/// `tests/c_smoke/cube.nif` is this builder's 64-unit cube (delete it to
+/// regenerate; a stale copy fails), and every substring / size the C++ smoke
+/// test checks holds through the Rust side of the same C ABI -- so a smoke
+/// failure can only be the header, the link or the CRT.
+#[test]
+fn c_smoke_fixture_and_expectations() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/c_smoke/cube.nif");
+    let c = cube([0.0; 3], [64.0; 3]);
+    if !path.exists() {
+        std::fs::write(&path, &c).unwrap();
+    }
+    assert_eq!(std::fs::read(&path).expect("fixture"), c, "cube.nif is stale");
+    let s = |p: *mut std::os::raw::c_char| {
+        // SAFETY: a NUL-terminated string from the library.
+        unsafe { CStr::from_ptr(p).to_str().unwrap().to_owned() }
+    };
+    let mut out: *mut std::os::raw::c_char = std::ptr::null_mut();
+    let mut er: *mut std::os::raw::c_char = std::ptr::null_mut();
+    // SAFETY: valid buffers / out-params for the duration of the calls.
+    unsafe {
+        let pa = NifPlacement {
+            pos: [0.0; 3],
+            rot: [0.0; 3],
+            scale: 0.0,
+        };
+        let pb = NifPlacement {
+            pos: [32.0, 0.0, 0.0],
+            ..pa
+        };
+        let o = CString::new(r#"{"voxel": 4}"#).unwrap();
+        let rc = nif_ffi::nif_intersect(
+            c.as_ptr(),
+            c.len(),
+            &pa,
+            c.as_ptr(),
+            c.len(),
+            &pb,
+            o.as_ptr(),
+            &mut out,
+            &mut er,
+        );
+        assert_eq!(rc, code::OK);
+        let j = s(out);
+        assert!(j.contains("\"intersects\":true"), "{j}");
+        assert!(j.contains("\"pct_a_inside_b\":50"), "{j}");
+        nif_ffi::nif_free(out.cast());
+
+        let map = CString::new(r#"{"S": "ShapeRenamed"}"#).unwrap();
+        let (mut nb, mut nlen, mut rep) = (std::ptr::null_mut(), 0usize, std::ptr::null_mut());
+        let rc = nif_ffi::nif_replace_strings(
+            c.as_ptr(),
+            c.len(),
+            map.as_ptr(),
+            &mut nb,
+            &mut nlen,
+            &mut rep,
+            &mut er,
+        );
+        assert_eq!(rc, code::OK);
+        assert_eq!(nlen, c.len() + 11);
+        nif_ffi::nif_free(nb.cast());
+        nif_ffi::nif_free(rep.cast());
+
+        let (mut blob, mut blen, mut lay) = (std::ptr::null_mut(), 0usize, std::ptr::null_mut());
+        let rc = nif_ffi::nif_vbo(
+            c.as_ptr(),
+            c.len(),
+            nif_ffi::vbo::VBO_NORMAL | nif_ffi::vbo::VBO_INDEX_U16,
+            &mut blob,
+            &mut blen,
+            &mut lay,
+            &mut er,
+        );
+        assert_eq!(rc, code::OK);
+        assert_eq!(blen, 192 + 72);
+        assert!(s(lay).contains("\"index_format\":\"u16\""));
+        nif_ffi::nif_free(blob.cast());
+        nif_ffi::nif_free(lay.cast());
+    }
+}
+
 #[test]
 fn explicit_voxel_and_budget() {
     let c = cube([0.0; 3], [64.0; 3]);
