@@ -9,8 +9,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nif_ffi::inspect::{
-    MAX_BLOCKS, MAX_STRINGS, WHAT_BOUNDS, WHAT_HEADER, WHAT_SKIN, WHAT_STRINGS, WHAT_TEXTURES, code,
-    inspect,
+    MAX_BLOCKS, MAX_STRINGS, WHAT_BOUNDS, WHAT_HEADER, WHAT_SKIN, WHAT_STRINGS, WHAT_TEXTURES,
+    code, inspect,
 };
 
 const CAP: usize = 64 * 1024 * 1024;
@@ -64,7 +64,10 @@ fn corpus() -> Vec<(String, Vec<u8>)> {
     let mut v = vec![
         ("synthetic-se".to_string(), common::standard_mesh(100)),
         ("synthetic-le".to_string(), common::standard_mesh(83)),
-        ("synthetic-skinned".to_string(), common::weighted_skin_mesh()),
+        (
+            "synthetic-skinned".to_string(),
+            common::weighted_skin_mesh(),
+        ),
     ];
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../render-view/fixtures/facegen-repro/mod2_00013269.nif");
@@ -133,10 +136,7 @@ fn damaged_input_never_panics_or_allocates_hugely() {
     // so it cannot pollute the numbers above): parsing the over-cap bomb with
     // nif-header directly, i.e. without nif-ffi's cap, on ANOTHER thread, must
     // trip the counter -- a few hundred bytes of NifBlock per 6-byte block.
-    let big = common::empty_block_bomb(
-        CAP / std::mem::size_of::<nif_header::NifBlock>() + 1000,
-        0,
-    );
+    let big = common::empty_block_bomb(CAP / std::mem::size_of::<nif_header::NifBlock>() + 1000, 0);
     std::thread::spawn(move || {
         let nif = nif_header::NifFile::from_bytes(&big, "").unwrap();
         std::hint::black_box(&nif);

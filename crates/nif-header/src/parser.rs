@@ -2285,3 +2285,58 @@ mod avobject_flags_tests {
         assert!(is_hidden_flag(shape.flags));
     }
 }
+
+#[cfg(test)]
+mod shader_head_and_string_tests {
+    use super::{decode_nif_string, parse_shader};
+
+    /// nif.xml NiObjectNET for BSLightingShaderProperty: Shader Type (u32),
+    /// Name, Num Extra Data List + refs, Controller; then SF1, SF2, UV offset,
+    /// UV scale, Texture Set.
+    fn body(shader_type: u32, name: i32, extra: &[i32], texset: i32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&shader_type.to_le_bytes());
+        b.extend_from_slice(&name.to_le_bytes());
+        b.extend_from_slice(&(extra.len() as u32).to_le_bytes());
+        for x in extra {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // controller
+        b.extend_from_slice(&0x8240_0301u32.to_le_bytes()); // SF1
+        b.extend_from_slice(&0x8021u32.to_le_bytes()); // SF2
+        for c in [0.0f32, 0.0, 1.0, 1.0] {
+            b.extend_from_slice(&c.to_le_bytes());
+        }
+        b.extend_from_slice(&texset.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn shader_type_precedes_name_with_and_without_extra_data() {
+        let strings: Vec<String> = ["zero", "one", "two", "HairMat"].map(String::from).into();
+        for extra in [&[][..], &[9, 10][..]] {
+            let s = parse_shader("BSLightingShaderProperty", &body(1, 3, extra, 7), &strings)
+                .expect("parses");
+            // Old decode: name = strings[shader_type] = "one", fields shifted.
+            assert_eq!(s.name, "HairMat", "extra {extra:?}");
+            assert_eq!(s.shader_type, 1);
+            assert_eq!(s.shader_flags_1, 0x8240_0301);
+            assert_eq!(s.texture_set_ref, 7);
+            assert_eq!(s.uv_scale, [1.0, 1.0]);
+        }
+    }
+
+    #[test]
+    fn strings_are_utf8_else_windows_1252() {
+        assert_eq!(decode_nif_string(b"plain\\path.dds"), "plain\\path.dds");
+        assert_eq!(decode_nif_string("naïve".as_bytes()), "naïve");
+        assert_eq!(
+            decode_nif_string(b"caf\xE9 \x80 \x81 \x9F"),
+            "caf\u{e9} \u{20ac} \u{81} \u{178}"
+        );
+        // Every byte maps to exactly one char: nothing is lost.
+        let all: Vec<u8> = (0x80..=0xFFu8).collect();
+        assert_eq!(decode_nif_string(&all).chars().count(), all.len());
+        assert!(!decode_nif_string(&all).contains('\u{FFFD}'));
+    }
+}

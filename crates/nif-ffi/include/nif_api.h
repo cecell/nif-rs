@@ -15,16 +15,25 @@
  *   kernel32.lib advapi32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib
  *   (plus msvcrt.lib / the CRT you link with /MD).
  * All of these are system libraries; no extra DLL ships with the exe.
- * Release .lib is ~14 MB because the workspace release profile keeps
- * line-table debug info; it links down to a small footprint.
+ * Size: the release .lib is ~14 MB because the workspace release profile
+ * keeps line-table debug info.  Build without it, without editing the
+ * workspace, by setting CARGO_PROFILE_RELEASE_DEBUG=0 in cargo's environment
+ * (CMake: `cmake -E env CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release
+ * -p nif-ffi --target-dir <own dir>`); README.md has the snippet and figures.
+ * The linker keeps only referenced code either way.
  *
  * Formats: NIF 20.2.0.7, user version 12, BS version 83 (Skyrim LE) or 100
  * (Skyrim SE).  Anything else -> NIF_ERR_UNSUPPORTED_FORMAT.
  *
  * Memory: every char* the library returns (out_json, err) is allocated by the
  * library and MUST be released with nif_free().  nif_free(NULL) is a no-op.
- * Never free them with free()/delete.  On a non-zero return *out_json is NULL
- * and *err (if err != NULL) holds a UTF-8 message.
+ * Never free them with free()/delete.  *out_json and *err are set to NULL on
+ * entry.  On success *out_json is set and *err stays NULL; on a non-zero
+ * return *out_json is NULL and *err (if err != NULL) holds a UTF-8 message.
+ *
+ * Strings in the JSON: NIF bytes that are valid UTF-8 are passed through;
+ * other bytes are decoded as Windows-1252 (lossless: every byte maps to one
+ * character, never U+FFFD).  The JSON text is always valid UTF-8.
  *
  * JSON schema: see crates/nif-ffi/README.md (stable key names).
  */
@@ -47,7 +56,7 @@ extern "C" {
 #define NIF_ERR_PARSE               2 /* not a NIF, truncated, or damaged          */
 #define NIF_ERR_UNSUPPORTED_FORMAT  3 /* a NIF, but not Skyrim LE/SE 20.2.0.7     */
 #define NIF_ERR_PANIC               4 /* internal error caught at the boundary (or OOM) */
-#define NIF_ERR_TOO_LARGE           5 /* input larger than 1 GiB                   */
+#define NIF_ERR_TOO_LARGE           5 /* input > 1 GiB, or > 100000 blocks / strings */
 #define NIF_ERR_UNSUPPORTED_FLAGS   6 /* what_flags has unknown / not-yet-implemented bits */
 #define NIF_ERR_REFUSED             7 /* reserved: nif_replace_strings declined to write (Batch C) */
 

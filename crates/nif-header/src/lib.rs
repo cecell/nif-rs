@@ -584,7 +584,8 @@ impl NifFile {
             if is_face_tint_texture_set(textures) {
                 continue; // a Face_Tint shader never had its tint cleared
             }
-            if s.trailing_tint_color.is_some() && !(slot_empty(textures, 4) && slot_empty(textures, 5))
+            if s.trailing_tint_color.is_some()
+                && !(slot_empty(textures, 4) && slot_empty(textures, 5))
             {
                 clear_hair_tint.push(i);
             }

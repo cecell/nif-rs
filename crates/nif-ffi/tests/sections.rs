@@ -80,8 +80,14 @@ fn bounds_skinned_weighted_bind_pose() {
     // v2 -> 0.5*((-2,0,0)+(0,0,50)) + 0.5*((0,2,0)+(0,0,-50)) = (-1,1,0)
     assert_eq!(f32s(&b["aabb"]["min"]), [-1.0, 1.0, 0.0]);
     assert_eq!(f32s(&b["aabb"]["max"]), [0.0, 1.0, 50.0]);
-    assert_eq!(f32s(&b["aabb_root_transform_applied"]["min"]), [99.0, 1.0, 0.0]);
-    assert_eq!(f32s(&b["aabb_root_transform_applied"]["max"]), [100.0, 1.0, 50.0]);
+    assert_eq!(
+        f32s(&b["aabb_root_transform_applied"]["min"]),
+        [99.0, 1.0, 0.0]
+    );
+    assert_eq!(
+        f32s(&b["aabb_root_transform_applied"]["max"]),
+        [100.0, 1.0, 50.0]
+    );
     assert_eq!(b["shapes"][0]["placement"], "skin_weighted");
 }
 
@@ -94,7 +100,16 @@ fn bounds_skinned_bones_agree_without_weights() {
     let blocks = vec![
         node(0, 0, [100.0, 0.0, 0.0], IDENT_ROT, 1.0, &[1, 2]),
         node(1, 0, [0.0, 0.0, 50.0], ROT_Z90, 1.0, &[]),
-        shape(2, 0, [0.0; 3], IDENT_ROT, 1.0, &[[1.0, 0.0, 0.0], [0.0, 2.0, 3.0]], 3, -1),
+        shape(
+            2,
+            0,
+            [0.0; 3],
+            IDENT_ROT,
+            1.0,
+            &[[1.0, 0.0, 0.0], [0.0, 2.0, 3.0]],
+            3,
+            -1,
+        ),
         skin_instance(4, 0, &[1]),
         skin_data(
             (IDENT_ROT, [0.0; 3], 1.0),
@@ -168,7 +183,10 @@ fn windows_1252_strings_are_decoded_losslessly() {
     patch_bytes(&mut bytes, b"Qx", b"\x93x"); // header string: 0x93 = U+201C
     let v = inspect(&bytes, WHAT_HEADER | WHAT_TEXTURES | WHAT_STRINGS).unwrap();
     assert_eq!(v["header"]["strings"][1], "\u{201C}x");
-    assert_eq!(v["textures"][0]["slots"][0]["path"], "textures\\caf\u{e9}.dds");
+    assert_eq!(
+        v["textures"][0]["slots"][0]["path"],
+        "textures\\caf\u{e9}.dds"
+    );
     // valid UTF-8 stays UTF-8
     assert_eq!(v["textures"][0]["slots"][1]["path"], "textures\\naïve.dds");
     let text = serde_json::to_string(&v).unwrap();
@@ -398,7 +416,12 @@ mod ffi {
             (std::ptr::null(), 10, WHAT_HEADER, code::INVALID_ARG),
             (nif.as_ptr(), nif.len(), 0, code::INVALID_ARG),
             (nif.as_ptr(), 20, WHAT_HEADER, code::PARSE),
-            (nif.as_ptr(), nif.len(), WHAT_COLLISION, code::UNSUPPORTED_FLAGS),
+            (
+                nif.as_ptr(),
+                nif.len(),
+                WHAT_COLLISION,
+                code::UNSUPPORTED_FLAGS,
+            ),
         ];
         for (buf, len, what, want) in cases {
             let mut out = 0x10 as *mut c_char; // stale garbage
@@ -651,7 +674,10 @@ fn readme_schema_check_fires_on_a_missing_key() {
     let mutated = readme.replacen("\"vertex_count\":", "\"vertex_cnt\":", 1);
     assert_ne!(mutated, readme);
     let e = keys_check(&mutated, &schema_outputs()).unwrap_err();
-    assert!(e.contains("vertex_cnt") && e.contains("vertex_count"), "{e}");
+    assert!(
+        e.contains("vertex_cnt") && e.contains("vertex_count"),
+        "{e}"
+    );
 }
 
 // Real-mesh sweep and investigations: tests/real_meshes.rs (#[ignore]d).

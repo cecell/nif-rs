@@ -88,11 +88,7 @@ pub fn shape(
 
 /// BSTriShape with positions + skinning data (vertex_desc 0x041, stride 7 words:
 /// pos 4 floats... here xyz + bitangent-x pad, then 4 half weights + 4 u8 indices).
-pub fn skinned_shape(
-    name_idx: i32,
-    verts: &[([f32; 3], [f32; 4], [u8; 4])],
-    skin: i32,
-) -> Blk {
+pub fn skinned_shape(name_idx: i32, verts: &[([f32; 3], [f32; 4], [u8; 4])], skin: i32) -> Blk {
     let mut b = av_prefix(name_idx, 0, [0.0; 3], IDENT_ROT, 1.0);
     b.extend_from_slice(&[0u8; 16]); // bounding sphere
     i(&mut b, skin);

@@ -78,9 +78,18 @@ fn real_meshes_inspect_without_error() {
     let mut placements: BTreeMap<String, usize> = BTreeMap::new();
     let mut shader_types: BTreeMap<u64, usize> = BTreeMap::new();
     let mut legacy: BTreeMap<String, usize> = BTreeMap::new();
-    let (mut checked, mut bytes_total, mut max_blocks, mut non_ascii) = (0usize, 0usize, 0usize, 0usize);
+    let (mut checked, mut bytes_total, mut max_blocks, mut non_ascii) =
+        (0usize, 0usize, 0usize, 0usize);
     let mut min_block_size = u32::MAX;
+    let mut max_strings = 0usize;
     let mut hard_failures = Vec::new();
+    let mut parse_errors: Vec<String> = Vec::new();
+    // Damaged files exist in real mod setups (2026-11-20: 4 truncated
+    // BodySlide `_1.nif` outputs of one mod); allow a stated number.
+    let max_parse: usize = std::env::var("NIF_SWEEP_MAX_PARSE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     for p in files.iter().step_by(step) {
         let Ok(bytes) = std::fs::read(p) else {
             continue;
@@ -98,7 +107,11 @@ fn real_meshes_inspect_without_error() {
                 *per_engine.entry(eng.clone()).or_default() += 1;
                 for s in v["bounds"]["skipped"].as_array().unwrap() {
                     *skipped
-                        .entry(format!("{eng} {} {}", s["reason"].as_str().unwrap(), s["type"]))
+                        .entry(format!(
+                            "{eng} {} {}",
+                            s["reason"].as_str().unwrap(),
+                            s["type"]
+                        ))
                         .or_default() += 1;
                 }
                 for s in v["bounds"]["shapes"].as_array().unwrap() {
@@ -111,6 +124,7 @@ fn real_meshes_inspect_without_error() {
                 }
                 let nif = NifFile::from_bytes(&bytes, "").unwrap();
                 max_blocks = max_blocks.max(nif.blocks.len());
+                max_strings = max_strings.max(nif.strings.len());
                 if let Some(m) = nif.block_sizes.iter().min() {
                     min_block_size = min_block_size.min(*m);
                 }
@@ -141,7 +155,14 @@ fn real_meshes_inspect_without_error() {
                 }
             }
             Err(e) => {
-                if e.code != code::UNSUPPORTED_FORMAT {
+                if e.code == code::PARSE {
+                    parse_errors.push(format!(
+                        "{} ({} bytes): {}",
+                        p.display(),
+                        bytes.len(),
+                        e.message
+                    ));
+                } else if e.code != code::UNSUPPORTED_FORMAT {
                     hard_failures.push(format!(
                         "{} ({} bytes): code {} {}",
                         p.display(),
@@ -183,13 +204,26 @@ fn real_meshes_inspect_without_error() {
         eprintln!("  {n:>6}  {k}");
     }
     eprintln!(
-        "max block count {max_blocks}, min block body size {min_block_size}, files with non-ASCII JSON {non_ascii}"
+        "max block count {max_blocks}, max string count {max_strings}, min block body size {min_block_size}, files with non-ASCII JSON {non_ascii}"
+    );
+    for e in &parse_errors {
+        eprintln!("PARSE: {e}");
+    }
+    assert!(
+        parse_errors.len() <= max_parse,
+        "{} PARSE errors, NIF_SWEEP_MAX_PARSE={max_parse}",
+        parse_errors.len()
     );
     assert!(
         hard_failures.is_empty(),
         "{} failures:\n{}",
         hard_failures.len(),
-        hard_failures.iter().take(50).cloned().collect::<Vec<_>>().join("\n")
+        hard_failures
+            .iter()
+            .take(50)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 
@@ -336,10 +370,13 @@ fn matrix33_convention_from_skin_consistency() {
                 continue;
             }
             // Only interesting when some bone has a real rotation.
-            let rotated = si.bone_refs.iter().any(|&r| match nif.block(r.max(0) as usize) {
-                Some(NifBlock::Node(n)) => (n.rotation[1] - n.rotation[3]).abs() > 0.05,
-                _ => false,
-            });
+            let rotated = si
+                .bone_refs
+                .iter()
+                .any(|&r| match nif.block(r.max(0) as usize) {
+                    Some(NifBlock::Node(n)) => (n.rotation[1] - n.rotation[3]).abs() > 0.05,
+                    _ => false,
+                });
             if !rotated {
                 continue;
             }
@@ -513,7 +550,8 @@ fn skinned_bind_pose_placement() {
                 (lo, hi)
             };
             let truth = bbox(&|v| maps[0].apply(v));
-            let close = |bb: ([f32; 3], [f32; 3])| dist(bb.0, truth.0) < 0.05 && dist(bb.1, truth.1) < 0.05;
+            let close =
+                |bb: ([f32; 3], [f32; 3])| dist(bb.0, truth.0) < 0.05 && dist(bb.1, truth.1) < 0.05;
             let ov = skin_xf(&sd.overall_transform, false);
             let inv_s = if ov.s != 0.0 { 1.0 / ov.s } else { 1.0 };
             let rt = tr(&ov.r);
