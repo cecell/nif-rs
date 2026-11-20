@@ -599,6 +599,7 @@ fn header_codes_match_rust_codes() {
     assert_eq!(get("NIF_ERR_REFUSED"), code::REFUSED);
     assert_eq!(get("NIF_ERR_NOT_REPRESENTABLE"), code::NOT_REPRESENTABLE);
     assert_eq!(get("NIF_ERR_INVALID_MAP"), code::INVALID_MAP);
+    assert_eq!(get("NIF_ERR_INVALID_OPTIONS"), code::INVALID_OPTIONS);
     let flag = |name: &str| -> u32 {
         let l = text
             .lines()
@@ -614,6 +615,15 @@ fn header_codes_match_rust_codes() {
     assert_eq!(flag("NIF_WHAT_SKIN"), WHAT_SKIN);
     assert_eq!(flag("NIF_WHAT_EXTRA_DATA"), WHAT_EXTRA_DATA);
     assert_eq!(flag("NIF_WHAT_COLLISION"), WHAT_COLLISION);
+    use nif_ffi::vbo::*;
+    assert_eq!(flag("NIF_VBO_NORMAL"), VBO_NORMAL);
+    assert_eq!(flag("NIF_VBO_UV"), VBO_UV);
+    assert_eq!(flag("NIF_VBO_COLOR"), VBO_COLOR);
+    assert_eq!(flag("NIF_VBO_TANGENT"), VBO_TANGENT);
+    assert_eq!(flag("NIF_VBO_BITANGENT"), VBO_BITANGENT);
+    assert_eq!(flag("NIF_VBO_INDEX_U16"), VBO_INDEX_U16);
+    assert_eq!(flag("NIF_VBO_NO_TRANSFORM"), VBO_NO_TRANSFORM);
+    assert_eq!(flag("NIF_VBO_BIND_SKIN"), VBO_BIND_SKIN);
 }
 
 // ------------------------------------------------------------ README schema

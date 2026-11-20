@@ -40,6 +40,7 @@ pub mod edit;
 mod error;
 pub mod extra_data;
 mod parser;
+pub mod solid;
 
 pub use blockread::BlockDecodeError;
 #[allow(deprecated)]
