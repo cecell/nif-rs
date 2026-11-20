@@ -27,7 +27,7 @@ add_custom_command(
 ```
 
 (A separate `--target-dir` keeps it from invalidating the workspace's own
-release artifacts.) Measured 2026-11-20: 14,480,754 bytes with the workspace
+release artifacts.) Measured 2026-11-20: 14,530,270 bytes with the workspace
 profile. The `CARGO_PROFILE_RELEASE_DEBUG=0` size is NOT measured yet (the
 agent sandbox that built this could neither pass `--config` nor keep an
 environment variable between commands). The linker drops unreferenced code
