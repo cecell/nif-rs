@@ -348,7 +348,14 @@ pub fn compressed_mesh_mesh() -> Vec<u8> {
 
 /// Strings of [`more_extra_mesh`].
 pub const MORE_STRINGS: [&str; 8] = [
-    "Root", "Keys", "start", "end", "LOD", "Bip01 Head", "Decal", "Bin",
+    "Root",
+    "Keys",
+    "start",
+    "end",
+    "LOD",
+    "Bip01 Head",
+    "Decal",
+    "Bin",
 ];
 
 /// The extra-data kinds added in review (text keys, bone LOD, decal

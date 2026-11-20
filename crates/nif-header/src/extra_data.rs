@@ -757,8 +757,8 @@ mod tests {
             raw.extend(n.to_le_bytes());
             raw.extend(vec![0u8; n as usize * 24]);
         }
-        let (_, p) = decode_extra_data(0, "BSDecalPlacementVectorExtraData", &raw, &strings())
-            .unwrap();
+        let (_, p) =
+            decode_extra_data(0, "BSDecalPlacementVectorExtraData", &raw, &strings()).unwrap();
         assert_eq!(
             p,
             ExtraDataPayload::DecalPlacement {

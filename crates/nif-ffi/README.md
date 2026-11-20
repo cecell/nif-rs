@@ -292,8 +292,17 @@ Decisions:
 2. **Owner vs target.** `owner_block` is the node / shape whose `NiAVObject`
    collision ref names the object (the parser now keeps that ref); it places
    the object. `target_block` is the object's own back-pointer. They agree except
-   for ~350 objects of 64,745 loose meshes (a target left on `Scene Root` while a
-   child holds the ref, a stale target). With no owner the target is used.
+   for 351 of 26,293 collision objects in 64,749 loose meshes (a target left on
+   `Scene Root` while a child holds the ref, a stale target). With no owner the
+   target is used. **Evidence the owner is right** (review, 2026-11-20): NifSkope
+   places a body at `worldTrans()` of the node whose `Collision Object` link names
+   it (`src/gl/glnode.cpp`, `Node::transform`), never at the target; and on the
+   real data (`nif-header` test `owner_vs_target_placement_against_visible_geometry`)
+   of the 308 mismatches where the two placements differ, the owner placement
+   lies inside the visible geometry better in 169, the target in 1, 138 tie (the
+   remaining 43 place identically either way). `occluder-solver` still places by
+   the target (`FrameNode::Target`) to keep its published results; the evidence
+   says it should switch.
 3. **Materials.** `material` is a `SkyrimHavokMaterial` id (CRC32 of the CK
    material name). Convex / strips / list / transform shapes have one (in
    `shape_tree`, and applied to their triangles); SE compressed meshes give it per
@@ -311,18 +320,29 @@ Decisions:
    `occluder-solver` always did), list, convex transform, transform, and LE
    `bhkNiTriStripsShape`, `bhkPackedNiTriStripsShape` (+ `hkPackedNiTriStripsData`),
    `bhkMultiSphereShape`. Only `bhkNiTriStripsShape` occurs in the loose SE meshes
-   (7 objects, vanilla leftovers such as `architecture\windhelm\whvalunstrad21.nif`):
-   **its vertices are in NIF units, not Havok metres** (measured: scaling by
-   69.99125 made the collision 70x the visual bounds; as stored it equals them), so
-   they are not scaled. **The packed-strips and multi-sphere frames are
-   unverified**: no real mesh has them; they follow `nif.xml` (Havok metres) and
-   are covered by synthetic tests only.
+   (12 blocks in 7 objects, vanilla leftovers such as
+   `architecture\windhelm\whvalunstrad21.nif`): **its vertices are in NIF units,
+   not Havok metres** (measured: scaling by 69.99125 made the collision 70x the
+   visual bounds; as stored `clutter\coffins\nordiccoffinstatic03.nif` matches
+   its visual box to 1e-5, the others within a few units; NifSkope agrees -- it
+   draws this shape at 1/7 under the body's x7, i.e. unscaled), so they are not
+   scaled. **No loose mesh (64,749 searched) has `bhkPackedNiTriStripsShape` or
+   `bhkMultiSphereShape`**, so their frame is unverified on real data: both are
+   treated as Havok metres (x 69.99125) like every other Havok shape, which is
+   what `nif.xml` implies (the packed shape's `Scale` / `Radius` are Havok values)
+   and what NifSkope does for the packed data (drawn under the body's metre
+   scale, no NIF-unit correction). Synthetic tests only.
 6. **Unknown shape types** are reported (`decoded: false`, a note, a line in
    `unsupported`) and never fatal; any `bhk*` / `hk*` block type the decoder does
    not recognise is listed in `unknown_blocks`.
 7. **Constraints** (ragdoll, hinge, limited hinge, ball-and-socket, malleable,
    prismatic, stiff spring) report the type, the two entity refs (rigid body
-   block indices) and the priority; pivots / limits are not decoded.
+   block indices) and the priority; pivots / limits are not decoded. A
+   `bhkMalleableConstraint` starts with its own `bhkConstraintCInfo` like every
+   constraint; `wrapped_type` is the `hkConstraintType` that follows it (fixed in
+   review: Batch B read the type first, shifting every field by 4 bytes).
+   `bhkBallSocketConstraintChain` (3 real blocks) has a different layout and is
+   listed in `unknown_blocks`.
 8. **Caps.** At most 1,048,576 collision triangles per file (the rest are
    dropped, with a line in `unsupported`), 4,096 vertices per convex hull,
    4,096 shape visits per object and 50,000 per file.

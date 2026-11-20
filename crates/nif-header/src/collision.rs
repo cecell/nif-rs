@@ -1981,7 +1981,11 @@ mod tests {
             .collect();
         let first = convex_hull_tris(&v);
         for _ in 0..40 {
-            assert_eq!(convex_hull_tris(&v), first, "hull order differs between runs");
+            assert_eq!(
+                convex_hull_tris(&v),
+                first,
+                "hull order differs between runs"
+            );
         }
     }
 

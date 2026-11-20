@@ -698,11 +698,7 @@ fn schema_outputs() -> Vec<Value> {
 #[test]
 fn extra_data_text_keys_bone_lod_decal_binary_large_ref() {
     for bs in [100, 83] {
-        let v = inspect(
-            &extra::more_extra_mesh(bs),
-            WHAT_EXTRA_DATA | WHAT_STRINGS,
-        )
-        .unwrap();
+        let v = inspect(&extra::more_extra_mesh(bs), WHAT_EXTRA_DATA | WHAT_STRINGS).unwrap();
         for b in v["extra_data"]["blocks"].as_array().unwrap() {
             assert!(b["error"].is_null(), "{b}");
             assert_eq!(b["owners"], serde_json::json!([0]));
