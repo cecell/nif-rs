@@ -830,7 +830,7 @@ fn batch_f_examples_match_an_independent_walk() {
         .collect();
     for p in [
         "meshes\\dlc01\\plants\\dlc1houseingrdglowplant01.nif",
-        "meshes\\landscape\\trees\\treepineforeststump02amshrm.nif",
+        "meshes\\landscape\\plants\\treepineforeststump02amshrm.nif",
         "meshes\\plants\\floracabbage01.nif",
     ] {
         let Some(bytes) = arcs.iter().find_map(|a| a.extract(p).ok()) else {
