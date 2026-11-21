@@ -122,17 +122,209 @@ fn undecoded_node_is_reported_and_trailing_bytes_are_refused() {
     for h in HANDLED_NODE_TYPES {
         assert!(!UNSUPPORTED_NODE_TYPES.contains(h), "{h} in both lists");
     }
-    // A NiSwitchNode with one stray byte: the block is not silently accepted
-    // as a node with a tail (links fail, so no switch_nodes entry).
+    // A NiSwitchNode with one stray byte: the tail is not accepted (no
+    // switch_nodes entry), the child is still placed through the node, and the
+    // refusal is REPORTED (1.5.0 review: the first draft dropped the node's
+    // whole ObjectLinks silently, collision / extra-data refs included).
     let mut bad = tail_for("NiSwitchNode");
     bad.push(0xAA);
     let blocks = vec![
         tailed("NiNode", &[], &[1], [0.0; 3]),
-        tailed("NiSwitchNode", &bad, &[2], [0.0; 3]),
+        tailed("NiSwitchNode", &bad, &[2], [10.0, 0.0, 0.0]),
+        one_shape(),
+    ];
+    let bytes = build(100, &["Root"], &blocks);
+    let v = inspect(&bytes, WHAT_BOUNDS).unwrap();
+    assert!(v["bounds"]["switch_nodes"].as_array().unwrap().is_empty());
+    assert_eq!(v["bounds"]["shapes"][0]["placement"], "node_chain");
+    let sk = v["bounds"]["skipped"].as_array().unwrap();
+    assert_eq!(sk.len(), 1, "{sk:?}");
+    assert_eq!(sk[0]["block"], 1);
+    assert!(
+        sk[0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("node_tail_not_decoded: 1 bytes after the NiSwitchNode"),
+        "{sk:?}"
+    );
+    let nif = NifFile::from_bytes(&bytes, "").unwrap();
+    let l = nif.object_links[1].as_ref().expect("links kept");
+    assert_eq!(l.node_tail, None);
+    // Truncated (the 6-byte tail cut to 5) is reported the same way.
+    let mut short = tail_for("NiSwitchNode");
+    short.pop();
+    let blocks = vec![
+        tailed("NiNode", &[], &[1], [0.0; 3]),
+        tailed("NiSwitchNode", &short, &[2], [0.0; 3]),
         one_shape(),
     ];
     let v = inspect(&build(100, &["Root"], &blocks), WHAT_BOUNDS).unwrap();
-    assert!(v["bounds"]["switch_nodes"].as_array().unwrap().is_empty());
+    let sk = v["bounds"]["skipped"].as_array().unwrap();
+    assert_eq!(sk.len(), 1, "{sk:?}");
+    assert!(
+        sk[0]["reason"].as_str().unwrap().contains("truncated"),
+        "{sk:?}"
+    );
+    // The Fallout 76 instanced node: children placed, tail reported.
+    let blocks = vec![
+        tailed("NiNode", &[], &[1], [0.0; 3]),
+        tailed(
+            "BSDistantObjectInstancedNode",
+            &[0; 12],
+            &[2],
+            [10.0, 0.0, 0.0],
+        ),
+        one_shape(),
+    ];
+    let v = inspect(&build(100, &["Root"], &blocks), WHAT_BOUNDS).unwrap();
+    assert_eq!(v["bounds"]["shapes"][0]["aabb"]["min"][0], 12.0);
+    let sk = v["bounds"]["skipped"].as_array().unwrap();
+    assert_eq!(sk.len(), 1, "{sk:?}");
+    assert!(sk[0]["reason"].as_str().unwrap().contains("Fallout 76"));
+}
+
+fn range_lod_data(center: [f32; 3], ranges: &[[f32; 2]]) -> Blk {
+    let mut body = Vec::new();
+    for f in center {
+        body.extend(f.to_le_bytes());
+    }
+    body.extend((ranges.len() as u32).to_le_bytes());
+    for r in ranges {
+        body.extend(r[0].to_le_bytes());
+        body.extend(r[1].to_le_bytes());
+    }
+    Blk {
+        ty: "NiRangeLODData",
+        body,
+    }
+}
+
+fn lod_tail(index: u32, data: i32) -> Vec<u8> {
+    [
+        3u16.to_le_bytes().to_vec(),
+        index.to_le_bytes().to_vec(),
+        data.to_le_bytes().to_vec(),
+    ]
+    .concat()
+}
+
+/// NiRangeLODData is decoded and reported; LOD0 (smallest near extent, here
+/// the SECOND child, so neither "child 0" nor `Index` would pick it) is the
+/// active branch, and `aabb_active_branch_only` boxes only it.
+#[test]
+fn lod_ranges_are_decoded_and_pick_lod0() {
+    let blocks = vec![
+        tailed("NiNode", &[], &[1], [0.0; 3]),
+        tailed("NiLODNode", &lod_tail(0, 4), &[2, 3], [0.0; 3]),
+        // child 0: far level, a point at z 50
+        shape(1, 0, [0.0; 3], IDENT_ROT, 1.0, &[[0.0, 0.0, 50.0]], -1, -1),
+        // child 1: near level (LOD0), a point at z 9
+        shape(1, 0, [0.0; 3], IDENT_ROT, 1.0, &[[0.0, 0.0, 9.0]], -1, -1),
+        range_lod_data([1.0, 2.0, 3.0], &[[800.0, 4000.0], [0.0, 800.0]]),
+    ];
+    let v = inspect(&build(100, &["Root"], &blocks), WHAT_BOUNDS).unwrap();
+    let b = &v["bounds"];
+    let sw = &b["switch_nodes"][0];
+    assert_eq!(sw["lod_data_type"], "NiRangeLODData");
+    assert_eq!(sw["lod_center"], serde_json::json!([1.0, 2.0, 3.0]));
+    assert_eq!(
+        sw["lod_ranges"],
+        serde_json::json!([[800.0, 4000.0], [0.0, 800.0]])
+    );
+    assert_eq!(sw["active_index"], 0);
+    assert_eq!(sw["active_child"], 3);
+    assert_eq!(b["shapes"][0]["active_branch"], false);
+    assert_eq!(b["shapes"][1]["active_branch"], true);
+    // Default box: all children. Active-branch box: LOD0 only.
+    assert_eq!(b["aabb"]["max"][2], 50.0);
+    assert_eq!(b["aabb_active_branch_only"]["max"][2], 9.0);
+    assert_eq!(b["aabb_active_branch_only"]["min"][2], 9.0);
+    assert!(b["skipped"].as_array().unwrap().is_empty(), "{b}");
+
+    // Damaged range data (one level for two children): reported, and the
+    // active child falls back to Index.
+    let mut blocks = blocks;
+    blocks[4] = range_lod_data([0.0; 3], &[[0.0, 1.0]]);
+    blocks[4].body.push(0);
+    let v = inspect(&build(100, &["Root"], &blocks), WHAT_BOUNDS).unwrap();
+    let b = &v["bounds"];
+    assert_eq!(b["switch_nodes"][0]["active_child"], 2);
+    assert_eq!(b["switch_nodes"][0]["lod_ranges"], serde_json::Value::Null);
+    let sk = b["skipped"].as_array().unwrap();
+    assert!(
+        sk.iter().any(|s| s["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("lod_data_not_decoded")),
+        "{sk:?}"
+    );
+}
+
+/// A switch node's active branch is its `Index` child, nested switches
+/// compose (a shape is active only if every switch above it selects it), and
+/// a shape outside any switch is always active.
+#[test]
+fn switch_active_branch_follows_index_through_nesting() {
+    let sw = |index: u32| [3u16.to_le_bytes().to_vec(), index.to_le_bytes().to_vec()].concat();
+    let pt = |z: f32| shape(1, 0, [0.0; 3], IDENT_ROT, 1.0, &[[0.0, 0.0, z]], -1, -1);
+    let blocks = vec![
+        tailed("NiNode", &[], &[1, 6], [0.0; 3]),
+        tailed("NiSwitchNode", &sw(1), &[2, 3], [0.0; 3]),
+        pt(1.0),                                           // #2 inactive
+        tailed("NiSwitchNode", &sw(0), &[4, 5], [0.0; 3]), // #3 active
+        pt(2.0),                                           // #4 active
+        pt(3.0),                                           // #5 inactive (inner)
+        pt(4.0),                                           // #6 no switch above
+    ];
+    let v = inspect(&build(100, &["Root"], &blocks), WHAT_BOUNDS).unwrap();
+    let act: Vec<_> = v["bounds"]["shapes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["block"].as_u64().unwrap(),
+                s["active_branch"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(act, [(2, false), (4, true), (5, false), (6, true)]);
+    assert_eq!(v["bounds"]["switch_nodes"][1]["active_child"], 4);
+    let a = &v["bounds"]["aabb_active_branch_only"];
+    assert_eq!(
+        (a["min"][2].as_f64(), a["max"][2].as_f64()),
+        (Some(2.0), Some(4.0))
+    );
+}
+
+/// The fuzz fixture is valid: every tail decodes (so the fuzz sweep's damage
+/// lands on decoded tails, not on a block that already failed).
+#[test]
+fn node_tail_fuzz_fixture_decodes_clean() {
+    let bytes = common::node_tail_mesh(100);
+    let nif = NifFile::from_bytes(&bytes, "").unwrap();
+    for (i, b) in nif.blocks.iter().enumerate() {
+        if let NifBlock::Node(n) = b {
+            let l = nif.object_links[i].as_ref().unwrap();
+            assert!(l.node_tail.is_some(), "#{i} {}: {:?}", n.block_type, l);
+        }
+    }
+    let v = inspect(&bytes, WHAT_BOUNDS).unwrap();
+    let b = &v["bounds"];
+    assert!(b["skipped"].as_array().unwrap().is_empty(), "{b}");
+    assert_eq!(b["shapes"].as_array().unwrap().len(), 9);
+    assert!(
+        b["shapes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["placement"] == "node_chain")
+    );
+    assert_eq!(b["switch_nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        b["switch_nodes"][1]["lod_ranges"],
+        serde_json::json!([[0.0, 500.0], [500.0, 3000.0]])
+    );
 }
 
 #[test]

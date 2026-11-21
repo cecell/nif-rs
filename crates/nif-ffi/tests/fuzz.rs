@@ -150,6 +150,12 @@ fn corpus() -> Vec<(String, Vec<u8>)> {
             "synthetic-compressed-mesh".to_string(),
             common::extra::compressed_mesh_mesh(),
         ),
+        // 1.5.0: every decoded node tail (switch / LOD + NiRangeLODData, tree,
+        // master particle, multibound, ordered, sort adjust, range).
+        (
+            "synthetic-node-tails-se".to_string(),
+            common::node_tail_mesh(100),
+        ),
     ];
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../render-view/fixtures/facegen-repro/mod2_00013269.nif");

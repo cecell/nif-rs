@@ -142,11 +142,16 @@ blocks below are checked against real output by `tests/sections.rs`
 
 ```
 { "aabb": { "min": [x,y,z], "max": [x,y,z] } | null,
-  "switch_nodes": [...],
+  "switch_nodes": [ { "block": i, "name": "", "type": "NiSwitchNode" | "NiLODNode",
+                      "children": [ i ], "active_index": n, "active_child": i | null,
+                      "switch_flags": n, "lod_data_ref": i | null,
+                      "lod_data_type": "NiRangeLODData" | null,
+                      "lod_center": [x,y,z] | null, "lod_ranges": [ [near, far] ] | null } ],
   "aabb_visible_only": ... | null,
   "aabb_root_transform_applied": ... | null,
-  "shapes":  [ { "block": i, "name": "", "type": "", "hidden": false, "skinned": false,
-                 "placement": "", "vertex_count": n, "aabb": {...} } ],
+  "aabb_active_branch_only": ... | null,
+  "shapes":  [ { "block": i, "name": "", "type": "", "hidden": false, "active_branch": true,
+                 "skinned": false, "placement": "", "vertex_count": n, "aabb": {...} } ],
   "skipped": [ { "block": i | null, "name": "", "type": "", "reason": "" } ] }
 ```
 

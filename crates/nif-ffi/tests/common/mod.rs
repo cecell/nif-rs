@@ -445,6 +445,80 @@ pub fn dismember(root: i32, bones: &[i32], parts: &[(u16, u16)]) -> Blk {
     }
 }
 
+/// A node of type `ty` with the NiNode body plus `tail` (the type's own fields).
+pub fn tailed_node(ty: &'static str, tail: &[u8], kids: &[i32], t: [f32; 3]) -> Blk {
+    let mut b = node(0, 0, t, IDENT_ROT, 1.0, kids).body;
+    b.extend_from_slice(tail);
+    Blk { ty, body: b }
+}
+
+/// Every node type with a decoded tail (1.5.0), nested, each parenting a
+/// shape, plus an `NiRangeLODData`: the fuzz sweep's truncations, flips and
+/// count bombs land on every switch index, LOD data ref / level count and the
+/// tree / master-particle ref arrays.
+pub fn node_tail_mesh(bs: u32) -> Vec<u8> {
+    let pt = |z: f32| shape(0, 0, [0.0; 3], IDENT_ROT, 1.0, &[[0.0, 0.0, z]], -1, -1);
+    let le = |v: u32| v.to_le_bytes().to_vec();
+    let mut lod_data = Vec::new();
+    for v in [0.0f32, 0.0, 0.0] {
+        lod_data.extend(v.to_le_bytes());
+    }
+    lod_data.extend(le(2));
+    for v in [0.0f32, 500.0, 500.0, 3000.0] {
+        lod_data.extend(v.to_le_bytes());
+    }
+    let blocks = vec![
+        tailed_node("NiNode", &[], &[1, 4, 6, 8, 10, 12, 14, 16], [0.0; 3]), // 0
+        tailed_node(
+            "NiSwitchNode",
+            &[vec![3, 0], le(1)].concat(),
+            &[2, 3],
+            [0.0; 3],
+        ), // 1
+        pt(1.0),                                                             // 2
+        pt(2.0),                                                             // 3
+        tailed_node(
+            "NiLODNode",
+            &[vec![3, 0], le(0), le(18)].concat(),
+            &[5, 17],
+            [0.0; 3],
+        ), // 4
+        pt(3.0),                                                             // 5
+        tailed_node(
+            "BSTreeNode",
+            &[le(1), le(0), le(2), le(0), le(1)].concat(),
+            &[7],
+            [0.0; 3],
+        ), // 6
+        pt(4.0),                                                             // 7
+        tailed_node(
+            "BSMasterParticleSystem",
+            &[vec![20, 0], le(1), le(9)].concat(),
+            &[9],
+            [0.0; 3],
+        ), // 8
+        pt(5.0),                                                             // 9
+        tailed_node(
+            "BSMultiBoundNode",
+            &[le(u32::MAX), le(1)].concat(),
+            &[11],
+            [0.0; 3],
+        ), // 10
+        pt(6.0),                                                             // 11
+        tailed_node("BSOrderedNode", &[0u8; 17], &[13], [0.0; 3]),           // 12
+        pt(7.0),                                                             // 13
+        tailed_node("NiSortAdjustNode", &le(1), &[15], [0.0; 3]),            // 14
+        pt(8.0),                                                             // 15
+        tailed_node("BSRangeNode", &[0, 2, 1], &[], [0.0; 3]),               // 16
+        pt(9.0),                                                             // 17
+        Blk {
+            ty: "NiRangeLODData",
+            body: lod_data,
+        }, // 18
+    ];
+    build(bs, &["Root"], &blocks)
+}
+
 /// Assemble a complete NIF file (20.2.0.7, user 12) with the given BS version.
 pub fn build(bs: u32, strings: &[&str], blocks: &[Blk]) -> Vec<u8> {
     let mut types: Vec<&str> = Vec::new();

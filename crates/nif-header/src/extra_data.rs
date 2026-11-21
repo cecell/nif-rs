@@ -24,8 +24,13 @@ pub struct ObjectLinks {
     /// `BSValueNode` payload; `None` for every other block type.
     pub value_node: Option<ValueNodeData>,
     /// The fields a node type adds after the `NiNode` body (switch index, LOD
-    /// data ref, range bytes, ...); `None` for a non-node block.
+    /// data ref, range bytes, ...); `None` for a non-node block, and for a node
+    /// whose tail did not decode to exactly the block end (see `node_tail_error`).
     pub node_tail: Option<NodeTail>,
+    /// Why a node block's tail was not decoded (stray bytes, truncated, or a
+    /// type whose tail layout is not implemented); `None` when it decoded or the
+    /// block is not a node. The refs above are valid either way.
+    pub node_tail_error: Option<String>,
 }
 
 /// Type-specific node fields (nif.xml, bsver 83 / 100); each is `None` for a
@@ -39,7 +44,7 @@ pub struct NodeTail {
     pub switch_flags: Option<u16>,
     /// `NiSwitchNode` active child index (position in the children list).
     pub switch_index: Option<u32>,
-    /// `NiLODNode` LOD level data block ref (`NiRangeLODData`, not decoded).
+    /// `NiLODNode` LOD level data block ref (decoded by [`NifFile::lod_ranges`]).
     pub lod_data_ref: Option<i32>,
     /// `BSRangeNode` (and Blast / DamageStage / Debris) min, max, current.
     pub range: Option<[u8; 3]>,
@@ -81,69 +86,29 @@ pub(crate) fn parse_object_links(
     let collision_ref = r.i32()?;
     let mut value_node = None;
     let mut node_tail = None;
+    let mut node_tail_error = None;
     if crate::parser::is_node_type(type_name) {
         let n_children = r.u32()?;
         r.skip_items(n_children, 4)?;
         let n_effects = r.u32()?; // NI_BS_LT_FO4: Skyrim streams always have it
         r.skip_items(n_effects, 4)?;
-        let mut t = NodeTail::default();
-        let mut checked = true;
-        match type_name {
-            "BSValueNode" => {
-                value_node = Some(ValueNodeData {
-                    value: r.u32()?,
-                    flags: r.u8()?,
-                });
+        // The tail is decoded on its own: a tail that does not end EXACTLY at
+        // the block end (or that runs short) drops only the tail, never the
+        // extra-data / controller / collision refs above, and is recorded in
+        // `node_tail_error` so a consumer reports it instead of guessing.
+        match parse_node_tail(&mut r, type_name) {
+            Ok((t, v)) if r.remaining() == 0 => {
+                node_tail = Some(t);
+                value_node = v;
             }
-            "NiSwitchNode" | "NiLODNode" => {
-                t.switch_flags = Some(r.u16()?);
-                t.switch_index = Some(r.u32()?);
-                if type_name == "NiLODNode" {
-                    t.lod_data_ref = Some(r.i32()?);
-                }
+            Ok(_) => {
+                node_tail_error = Some(format!(
+                    "{} bytes after the {type_name} fields",
+                    r.remaining()
+                ));
             }
-            "BSRangeNode" | "BSBlastNode" | "BSDamageStage" | "BSDebrisNode" => {
-                t.range = Some([r.u8()?, r.u8()?, r.u8()?]);
-            }
-            "BSMultiBoundNode" => {
-                t.multi_bound_ref = Some(r.i32()?);
-                t.culling_mode = Some(r.u32()?); // BS_GTE_SKY
-            }
-            "BSOrderedNode" => {
-                r.skip(16 + 1)?; // alpha sort bound (Vector4) + static bound (bool)
-            }
-            "NiSortAdjustNode" => {
-                r.skip(4)?; // sorting mode (the accumulator ref ends at 20.0.0.3)
-            }
-            "NiBillboardNode" => {
-                t.billboard_mode = Some(r.u16()?);
-            }
-            "BSTreeNode" => {
-                let n1 = r.u32()?;
-                r.skip_items(n1, 4)?;
-                let n2 = r.u32()?;
-                r.skip_items(n2, 4)?;
-            }
-            "BSMasterParticleSystem" => {
-                r.skip(2)?; // max emitter objects
-                let n = r.u32()?;
-                r.skip_items(n, 4)?;
-            }
-            // BSMultiBoundNode + an instance array whose element layout is not
-            // decoded: the prefix places the children, the tail is unverified.
-            "BSDistantObjectInstancedNode" => checked = false,
-            // NiNode, BSFadeNode, NiBone, NiCollisionSwitch, AvoidNode,
-            // RootCollisionNode, NiBSAnimationNode, NiBSParticleNode,
-            // BSLeafAnimNode, JPSJigsawNode: nif.xml adds no field.
-            _ => {}
+            Err(e) => node_tail_error = Some(e.to_string()),
         }
-        if checked && r.remaining() != 0 {
-            return r.malformed(format!(
-                "{} bytes after the {type_name} fields",
-                r.remaining()
-            ));
-        }
-        node_tail = Some(t);
     }
     Ok(ObjectLinks {
         extra_data_refs,
@@ -151,7 +116,119 @@ pub(crate) fn parse_object_links(
         collision_ref,
         value_node,
         node_tail,
+        node_tail_error,
     })
+}
+
+/// The fields `type_name` adds after the `NiNode` body (nif.xml, version
+/// 20.2.0.7, bsver 83 / 100). The caller checks that they end at the block end.
+fn parse_node_tail(
+    r: &mut Rd<'_>,
+    type_name: &str,
+) -> Result<(NodeTail, Option<ValueNodeData>), BlockDecodeError> {
+    let mut t = NodeTail::default();
+    let mut value_node = None;
+    match type_name {
+        "BSValueNode" => {
+            value_node = Some(ValueNodeData {
+                value: r.u32()?,
+                flags: r.u8()?,
+            });
+        }
+        "NiSwitchNode" | "NiLODNode" => {
+            t.switch_flags = Some(r.u16()?); // since 10.1.0.0
+            t.switch_index = Some(r.u32()?);
+            if type_name == "NiLODNode" {
+                // LOD Center / LOD Levels end at 10.0.1.0; the ref starts at 10.1.0.0.
+                t.lod_data_ref = Some(r.i32()?);
+            }
+        }
+        "BSRangeNode" | "BSBlastNode" | "BSDamageStage" | "BSDebrisNode" => {
+            t.range = Some([r.u8()?, r.u8()?, r.u8()?]);
+        }
+        "BSMultiBoundNode" => {
+            t.multi_bound_ref = Some(r.i32()?);
+            t.culling_mode = Some(r.u32()?); // BS_GTE_SKY
+        }
+        "BSOrderedNode" => {
+            r.skip(16 + 1)?; // alpha sort bound (Vector4) + static bound (bool)
+        }
+        "NiSortAdjustNode" => {
+            r.skip(4)?; // sorting mode (uint); the accumulator ref ends at 20.0.0.3
+        }
+        "NiBillboardNode" => {
+            t.billboard_mode = Some(r.u16()?); // since 10.1.0.0
+        }
+        "BSTreeNode" => {
+            let n1 = r.u32()?;
+            r.skip_items(n1, 4)?;
+            let n2 = r.u32()?;
+            r.skip_items(n2, 4)?;
+        }
+        "BSMasterParticleSystem" => {
+            r.skip(2)?; // max emitter objects
+            let n = r.u32()?;
+            r.skip_items(n, 4)?;
+        }
+        // Fallout 76 only (nif.xml `#F76#`): a BSMultiBoundNode followed by an
+        // instance array whose element layout is not decoded. The NiNode body
+        // still places the children; the tail is refused, so it is reported.
+        "BSDistantObjectInstancedNode" => {
+            return r.malformed("BSDistantObjectInstancedNode tail not decoded (Fallout 76 type)");
+        }
+        // NiNode, BSFadeNode, NiBone, NiCollisionSwitch, AvoidNode,
+        // RootCollisionNode, NiBSAnimationNode, NiBSParticleNode,
+        // BSLeafAnimNode, JPSJigsawNode: nif.xml adds no field.
+        _ => {}
+    }
+    Ok((t, value_node))
+}
+
+/// A decoded `NiRangeLODData` block (nif.xml): the LOD center and one
+/// `[near, far]` distance range per LOD level, in the `NiLODNode`'s children
+/// order (level `i` is child `i`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RangeLodData {
+    /// `LOD Center` (Vector3), in the LOD node's space.
+    pub center: [f32; 3],
+    /// `LOD Levels`: `[near extent, far extent]` per level.
+    pub ranges: Vec<[f32; 2]>,
+}
+
+/// Decode an `NiRangeLODData` body; the fields must end exactly at its end.
+pub fn parse_range_lod_data(block: usize, raw: &[u8]) -> Result<RangeLodData, BlockDecodeError> {
+    let mut r = Rd::new(block, "NiRangeLODData", raw);
+    let center = r.v3()?;
+    let n = r.u32()?;
+    let mut ranges = Vec::new();
+    for _ in 0..n {
+        ranges.push([r.f32()?, r.f32()?]);
+    }
+    if r.remaining() != 0 {
+        return r.malformed(format!("{} bytes after the LOD levels", r.remaining()));
+    }
+    Ok(RangeLodData { center, ranges })
+}
+
+impl NifFile {
+    /// The `NiRangeLODData` an `NiLODNode` block points at, decoded. `None` when
+    /// `node` is not an `NiLODNode`, has no data ref, or the ref names a block
+    /// of another type (`NiScreenLODData`); `Some(Err)` when it does not decode.
+    pub fn lod_ranges(&self, node: usize) -> Option<Result<RangeLodData, BlockDecodeError>> {
+        let r = self
+            .object_links
+            .get(node)?
+            .as_ref()?
+            .node_tail?
+            .lod_data_ref?;
+        let idx = usize::try_from(r).ok()?;
+        match self.blocks.get(idx)? {
+            NifBlock::Other { block_type, raw } if block_type == "NiRangeLODData" => {
+                Some(parse_range_lod_data(idx, raw))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// One `FurniturePosition` (`BSFurnitureMarker[Node]`).
@@ -925,8 +1002,62 @@ mod tests {
                 flags: 2
             })
         );
+        assert_eq!(l.node_tail_error, None);
+        // The same bytes as a NiNode: 5 stray bytes. The refs survive; only the
+        // tail is dropped, and the reason is recorded (never silent).
         let l = parse_object_links(1, "NiNode", &raw).unwrap();
         assert_eq!(l.value_node, None);
+        assert_eq!(l.node_tail, None);
+        assert_eq!(l.collision_ref, 9);
+        assert_eq!(l.extra_data_refs, [5, 6]);
+        assert!(
+            l.node_tail_error
+                .as_deref()
+                .unwrap()
+                .contains("5 bytes after"),
+            "{l:?}"
+        );
+        // A truncated tail (switch node, 1 of its 6 bytes) is the same.
+        let mut sw = raw[..raw.len() - 5].to_vec();
+        sw.push(3);
+        let l = parse_object_links(1, "NiSwitchNode", &sw).unwrap();
+        assert_eq!((l.node_tail, l.collision_ref), (None, 9));
+        assert!(l.node_tail_error.is_some());
+        // Exact: flags 3, index 0.
+        let mut sw = raw[..raw.len() - 5].to_vec();
+        sw.extend(3u16.to_le_bytes());
+        sw.extend(le(0));
+        let t = parse_object_links(1, "NiSwitchNode", &sw)
+            .unwrap()
+            .node_tail
+            .unwrap();
+        assert_eq!((t.switch_flags, t.switch_index), (Some(3), Some(0)));
+        // The Fallout 76 instanced node is never accepted with an unread tail.
+        let l = parse_object_links(1, "BSDistantObjectInstancedNode", &sw).unwrap();
+        assert!(l.node_tail.is_none() && l.node_tail_error.is_some());
+    }
+
+    #[test]
+    fn range_lod_data_decodes_exactly() {
+        let mut raw = Vec::new();
+        for f in [1.0f32, 2.0, 3.0] {
+            raw.extend(f.to_le_bytes());
+        }
+        raw.extend(le(2));
+        for f in [0.0f32, 500.0, 500.0, 2000.0] {
+            raw.extend(f.to_le_bytes());
+        }
+        let d = parse_range_lod_data(4, &raw).unwrap();
+        assert_eq!(d.center, [1.0, 2.0, 3.0]);
+        assert_eq!(d.ranges, [[0.0, 500.0], [500.0, 2000.0]]);
+        let mut extra = raw.clone();
+        extra.push(0);
+        assert!(parse_range_lod_data(4, &extra).is_err());
+        assert!(parse_range_lod_data(4, &raw[..raw.len() - 1]).is_err());
+        // A count bomb fails at the first missing byte.
+        let mut bomb = raw[..12].to_vec();
+        bomb.extend(le(u32::MAX));
+        assert!(parse_range_lod_data(4, &bomb).is_err());
         // A count that cannot fit is an error, not an allocation.
         let mut bomb = le(0).to_vec();
         bomb.extend(le(u32::MAX));
