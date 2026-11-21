@@ -1,221 +1,164 @@
-//! Batch E diagnostics (ignored): raw evidence for the non-finite-vertex meshes
-//! and the 8-vertex convex hulls. Needs `SKYRIM_DATA_PATH`.
+//! Batch E evidence on real vanilla meshes (ignored: needs `SKYRIM_DATA_PATH`
+//! and the vanilla `Skyrim - Meshes0/1.bsa`). Each test asserts the facts the
+//! README states about these files, so a decoder change that breaks one fails
+//! here instead of leaving the README wrong. (Review continuation: the first
+//! draft of this file printed and asserted nothing.)
 use nif_header::{NifBlock, NifFile};
 use std::path::PathBuf;
 
-/// Review: chain blocks per mesh for the consumer's 5 chain meshes, and the
-/// one vanilla bhkPlaneShape (size, layer).
-#[test]
-#[ignore = "reads vanilla BSAs (SKYRIM_DATA_PATH)"]
-fn probe_chain_and_plane() {
-    let mut total = 0;
-    for p in [
-        "meshes\\traps\\bonealarm01\\trapbonealarmhavok01.nif",
-        "meshes\\traps\\bonealarm02\\trapbonealarmbhavok.nif",
-        "meshes\\traps\\macetrap\\trapmace01.nif",
-        "meshes\\traps\\skullram\\trapskullram01.nif",
-        "meshes\\traps\\tripwire\\traptripwire01.nif",
-    ] {
-        let nif = NifFile::from_bytes(&bsa_bytes(p).unwrap(), "").unwrap();
-        let n = nif
-            .collision()
-            .constraints
-            .iter()
-            .filter(|c| c.kind == "bhkBallSocketConstraintChain")
-            .count();
-        total += n;
-        eprintln!("{p}: {n} chain block(s)");
-    }
-    eprintln!("chain blocks in the 5 meshes: {total}");
-    let p = "meshes\\plants\\switchnodechildren\\slaughterfisheggcluster01_1.nif";
-    let nif = NifFile::from_bytes(&bsa_bytes(p).unwrap(), "").unwrap();
-    for (i, b) in nif.blocks.iter().enumerate() {
-        if let NifBlock::Other { block_type, raw } = b
-            && block_type == "bhkPlaneShape"
-        {
-            let w: Vec<f32> = raw[16..]
-                .chunks(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            eprintln!("{p} #{i} plane: normal/constant/half/centre {w:?}");
-        }
-    }
-    for o in nif.collision().objects {
-        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for v in o.tris.iter().flatten() {
-            for a in 0..3 {
-                lo[a] = lo[a].min(v[a]);
-                hi[a] = hi[a].max(v[a]);
-            }
-        }
-        eprintln!(
-            "  object #{} solid={} layer={:?} kinds={:?} tris={} box {lo:?}..{hi:?}",
-            o.block,
-            o.is_solid(),
-            o.body.as_ref().map(|b| b.layer),
-            o.shape_kinds,
-            o.tris.len()
-        );
-    }
-}
-
-fn bsa_bytes(path: &str) -> Option<Vec<u8>> {
-    let data = PathBuf::from(std::env::var("SKYRIM_DATA_PATH").ok()?);
+fn bsa_bytes(path: &str) -> Vec<u8> {
+    let data = PathBuf::from(std::env::var("SKYRIM_DATA_PATH").expect("SKYRIM_DATA_PATH"));
     for a in ["Skyrim - Meshes0.bsa", "Skyrim - Meshes1.bsa"] {
         if let Ok(b) = bsa_reader::BsaArchive::open(&data.join(a))
             && let Ok(bytes) = b.extract(path)
         {
-            return Some(bytes);
+            return bytes;
         }
     }
-    None
+    panic!("{path} not in the vanilla mesh BSAs");
 }
 
+fn u32_at(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+/// README `bounds` note 8: the NaN vertices are in the FILE bytes (read at
+/// fixed offsets, no decoder), and the decoder agrees: one `lightRays:0`
+/// whose 297 positions are all NaN, every other shape finite.
 #[test]
 #[ignore = "reads vanilla BSAs (SKYRIM_DATA_PATH)"]
-fn probe_non_finite() {
-    for p in [
-        "meshes\\effects\\irkngthandpipeexplosion.nif",
-        "meshes\\magic\\explosionatronachstormattack.nif",
-        "meshes\\magic\\explosionilusiondark01.nif",
-        "meshes\\effects\\tg08irkngthandmercershockwave.nif",
-        "meshes\\magic\\tg08irkngthandmercershockwave.nif",
-    ] {
-        let Some(bytes) = bsa_bytes(p) else {
-            eprintln!("{p}: not found");
-            continue;
-        };
-        let pat = [0u8, 0, 0xc0, 0xff, 0, 0, 0xc0, 0xff, 0, 0, 0xc0, 0xff];
-        if let Some(off) = bytes.windows(12).position(|w| w == pat) {
-            let hex: Vec<String> = bytes[off..off + 48]
+fn nan_vertices_are_in_the_file_bytes() {
+    let b = bsa_bytes("meshes\\effects\\irkngthandpipeexplosion.nif");
+    let nan = 0xffc0_0000u32;
+    // Vertex desc at 0x379C, then vertex 0 at 0x37AC and vertex 1 at 0x37CC
+    // (32-byte stride): positions are three quiet NaNs.
+    let desc = u64::from_le_bytes(b[0x379c..0x37a4].try_into().unwrap());
+    assert_eq!(desc, 0x0003_B000_0765_0408, "vertex desc");
+    for v in [0x37ac, 0x37cc] {
+        for k in 0..3 {
+            assert_eq!(u32_at(&b, v + 4 * k), nan, "vertex at {v:#x}, comp {k}");
+        }
+    }
+    let nif = NifFile::from_bytes(&b, "").unwrap();
+    let mut nan_shapes = Vec::new();
+    for (i, blk) in nif.blocks.iter().enumerate() {
+        if let NifBlock::Shape(s) = blk {
+            let bad = s
+                .verts
                 .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            eprintln!(
-                "{p}: first NaN triple at file offset {off}: {}",
-                hex.join(" ")
+                .filter(|v| !v.iter().all(|c| c.is_finite()))
+                .count();
+            if bad > 0 {
+                assert_eq!(bad, s.verts.len(), "#{i}: partly NaN");
+                nan_shapes.push((i, s.name.clone(), s.verts.len()));
+            }
+        }
+    }
+    assert_eq!(nan_shapes.len(), 1, "{nan_shapes:?}");
+    assert_eq!(nan_shapes[0].0, 143);
+    assert_eq!(nan_shapes[0].2, 297);
+    assert!(
+        format!("{:?}", nan_shapes[0].1).contains("lightRays:0"),
+        "{nan_shapes:?}"
+    );
+}
+
+/// Item 4 of the review: the consumer counts MESHES (5 with a
+/// `bhkBallSocketConstraintChain`), the library BLOCKS (6):
+/// `traptripwire01.nif` carries two chains. Every chain decodes to its end.
+#[test]
+#[ignore = "reads vanilla BSAs (SKYRIM_DATA_PATH)"]
+fn chain_blocks_per_mesh_explain_six_vs_five() {
+    let mut total = 0;
+    for (p, want) in [
+        ("meshes\\traps\\bonealarm01\\trapbonealarmhavok01.nif", 1),
+        ("meshes\\traps\\bonealarm02\\trapbonealarmbhavok.nif", 1),
+        ("meshes\\traps\\macetrap\\trapmace01.nif", 1),
+        ("meshes\\traps\\skullram\\trapskullram01.nif", 1),
+        ("meshes\\traps\\tripwire\\traptripwire01.nif", 2),
+    ] {
+        let nif = NifFile::from_bytes(&bsa_bytes(p), "").unwrap();
+        let chains: Vec<_> = nif
+            .collision()
+            .constraints
+            .into_iter()
+            .filter(|c| c.kind == "bhkBallSocketConstraintChain")
+            .collect();
+        assert_eq!(chains.len(), want, "{p}");
+        for c in &chains {
+            assert_eq!(c.error, None, "{p} #{}", c.block);
+            assert!(
+                c.chained_entities.as_ref().is_some_and(|e| e.len() >= 2),
+                "{p} #{}",
+                c.block
             );
         }
-        let nif = NifFile::from_bytes(&bytes, "").unwrap();
-        for (i, b) in nif.blocks.iter().enumerate() {
-            if let NifBlock::Shape(s) = b {
-                let bad: Vec<usize> = s
-                    .verts
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| !v.iter().all(|c| c.is_finite()))
-                    .map(|(k, _)| k)
-                    .collect();
-                if s.verts.is_empty() {
-                    continue;
-                }
-                eprintln!(
-                    "{p} #{i} {} {:?} verts={} nonfinite={} first={:?}",
-                    s.block_type,
-                    s.name,
-                    s.verts.len(),
-                    bad.len(),
-                    bad.first()
-                );
-                if let Some(&k) = bad.first() {
-                    let v = s.verts[k];
-                    eprintln!(
-                        "   vert {k}: {:?} bits {:08x} {:08x} {:08x}; prev {:?}; next {:?}",
-                        v,
-                        v[0].to_bits(),
-                        v[1].to_bits(),
-                        v[2].to_bits(),
-                        k.checked_sub(1).map(|j| s.verts[j]),
-                        s.verts.get(k + 1)
-                    );
-                }
-            }
-        }
+        total += chains.len();
     }
+    assert_eq!(total, 6);
 }
 
-/// Writes the named vanilla meshes to cargo's per-target temp dir so their
-/// bytes can be read with a hex dump, independently of our decoder (review,
-/// Batch E), and dumps the phantom / chain / breakable blocks word by word.
-#[test]
-#[ignore = "reads vanilla BSAs (SKYRIM_DATA_PATH), writes to CARGO_TARGET_TMPDIR"]
-fn probe_extract() {
-    let out = env!("CARGO_TARGET_TMPDIR");
-    eprintln!("writing to {out}");
-    for p in [
-        "meshes\\effects\\irkngthandpipeexplosion.nif",
-        "meshes\\critters\\bee\\critterbeehive.nif",
-        "meshes\\traps\\macetrap\\trapmace01.nif",
-        "meshes\\actors\\atronachflame\\character assets\\skeleton.nif",
-    ] {
-        let Some(bytes) = bsa_bytes(p) else {
-            eprintln!("{p}: not found");
-            continue;
-        };
-        let name = p.rsplit('\\').next().unwrap();
-        std::fs::write(PathBuf::from(&out).join(name), &bytes).unwrap();
-        let nif = NifFile::from_bytes(&bytes, "").unwrap();
-        for (i, b) in nif.blocks.iter().enumerate() {
-            if let NifBlock::Other { block_type, raw } = b
-                && matches!(
-                    block_type.as_str(),
-                    "bhkSimpleShapePhantom"
-                        | "bhkBallSocketConstraintChain"
-                        | "bhkBreakableConstraint"
-                )
-            {
-                let words: Vec<String> = raw
-                    .chunks(4)
-                    .map(|c| {
-                        if c.len() == 4 {
-                            let u = u32::from_le_bytes(c.try_into().unwrap());
-                            format!("{u:08x}({})", f32::from_bits(u))
-                        } else {
-                            format!("{c:02x?}")
-                        }
-                    })
-                    .collect();
-                eprintln!(
-                    "{name} #{i} {block_type} len={}: {}",
-                    raw.len(),
-                    words.join(" ")
-                );
-            }
-        }
-    }
-}
-
+/// Items 2/3: the one vanilla `bhkPlaneShape` is on a SOLID layer (1, static),
+/// so it is new solid geometry for occluder-solver: a flat 4-triangle quad
+/// (both windings) at z = -0.008418838 m = -0.5892 units, i.e. through its
+/// AABB centre (n . x + w = 0), not at +0.5892.
 #[test]
 #[ignore = "reads vanilla BSAs (SKYRIM_DATA_PATH)"]
-fn probe_hulls() {
+fn vanilla_plane_is_solid_and_through_its_box_centre() {
+    let p = "meshes\\plants\\switchnodechildren\\slaughterfisheggcluster01_1.nif";
+    let nif = NifFile::from_bytes(&bsa_bytes(p), "").unwrap();
+    let objs: Vec<_> = nif
+        .collision()
+        .objects
+        .into_iter()
+        .filter(|o| o.shape_kinds.iter().any(|k| k == "bhkPlaneShape"))
+        .collect();
+    assert_eq!(objs.len(), 1);
+    let o = &objs[0];
+    assert!(o.is_solid());
+    assert_eq!(o.body.as_ref().map(|b| b.layer), Some(1));
+    assert_eq!(o.tris.len(), 4);
+    let z = -0.008_418_838_f32 * 69.991_25;
+    for v in o.tris.iter().flatten() {
+        assert!((v[2] - z).abs() < 1e-3, "{v:?}");
+    }
+}
+
+/// Item 2: the 3 vanilla needle hulls (8 points within ~2e-6 m of a segment)
+/// come out as a radius capsule, noted in the shape tree, on a NON-solid layer
+/// (weapons), so occluder-solver's solid-layer input does not change.
+#[test]
+#[ignore = "reads vanilla BSAs (SKYRIM_DATA_PATH)"]
+fn needle_hulls_are_capsules_on_non_solid_layers() {
+    fn notes(n: &nif_header::collision::ShapeNode, out: &mut Vec<String>) {
+        out.extend(n.note.clone());
+        for c in &n.children {
+            notes(c, out);
+        }
+    }
     for p in [
         "meshes\\weapons\\daedric\\daedricmace.nif",
         "meshes\\weapons\\daedric\\1stpersondaedricmace.nif",
         "meshes\\weapons\\daedric\\1stpersondaedricwaraxe.nif",
     ] {
-        let Some(bytes) = bsa_bytes(p) else {
-            eprintln!("{p}: not found");
-            continue;
-        };
-        let nif = NifFile::from_bytes(&bytes, "").unwrap();
-        for (i, b) in nif.blocks.iter().enumerate() {
-            if let NifBlock::Other { block_type, raw } = b
-                && block_type == "bhkConvexVerticesShape"
-            {
-                let rd = |o: usize| f32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
-                let nv = u32::from_le_bytes(raw[32..36].try_into().unwrap()) as usize;
-                eprintln!("{p} #{i} nv={nv} len={}", raw.len());
-                for k in 0..nv {
-                    let o = 36 + k * 16;
-                    eprintln!(
-                        "  v{k}: {:e} {:e} {:e} {:e}",
-                        rd(o),
-                        rd(o + 4),
-                        rd(o + 8),
-                        rd(o + 12)
-                    );
-                }
+        let nif = NifFile::from_bytes(&bsa_bytes(p), "").unwrap();
+        let mut hit = 0;
+        for o in nif.collision().objects {
+            let mut n = Vec::new();
+            if let Some(t) = &o.shape_tree {
+                notes(t, &mut n);
+            }
+            if n.iter().any(|s| s.starts_with("degenerate hull")) {
+                hit += 1;
+                assert!(!o.is_solid(), "{p} #{}: solid needle", o.block);
+                assert!(!o.tris.is_empty(), "{p} #{}", o.block);
+                assert!(
+                    n.iter().any(|s| s.contains("collinear")),
+                    "{p} #{}: {n:?}",
+                    o.block
+                );
             }
         }
+        assert_eq!(hit, 1, "{p}");
     }
 }
