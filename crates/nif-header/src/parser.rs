@@ -478,7 +478,7 @@ pub(crate) fn has_net_name(t: &str) -> bool {
         )
 }
 
-fn is_node_type(t: &str) -> bool {
+pub(crate) fn is_node_type(t: &str) -> bool {
     matches!(
         t,
         "NiNode"
@@ -493,6 +493,18 @@ fn is_node_type(t: &str) -> bool {
             | "BSDamageStage"
             | "BSDebrisNode"
             | "BSMasterParticleSystem"
+            | "NiSwitchNode"
+            | "NiLODNode"
+            | "NiSortAdjustNode"
+            | "NiBone"
+            | "NiCollisionSwitch"
+            | "AvoidNode"
+            | "RootCollisionNode"
+            | "NiBSAnimationNode"
+            | "NiBSParticleNode"
+            | "BSRangeNode"
+            | "BSDistantObjectInstancedNode"
+            | "JPSJigsawNode"
     )
 }
 

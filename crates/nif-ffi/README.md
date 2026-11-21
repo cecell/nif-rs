@@ -16,6 +16,24 @@ threshold), `bhkBallSocketConstraintChain`, `bhkSimpleShapePhantom` (new
 `collision.phantoms`), `bhkPlaneShape` and degenerate convex hulls decoded /
 reported; the /MT build recipe below.
 
+Batch F (version 1.5.0): every NiNode descendant that occurs in Skyrim is decoded
+as a node (new: `NiSwitchNode`, `NiLODNode`, `NiSortAdjustNode`, `BSRangeNode`,
+`BSDistantObjectInstancedNode` prefix, and the legacy `NiBone`,
+`NiCollisionSwitch`, `AvoidNode`, `RootCollisionNode`, `NiBSAnimationNode`,
+`NiBSParticleNode`, `JPSJigsawNode`), each tail checked to end exactly at the
+block end (`nif_header::NodeTail`, via `NifFile::object_links`). Vanilla
+`orphan_own_transform` went 611 shapes / 159 meshes -> 3 shapes / 1 mesh
+(`effects\dragoncrash\fxdragoncrashfurrow01.nif`: three `NewRoot` nodes that
+nothing references, a genuinely detached subtree). `bounds.switch_nodes` lists
+each switch / LOD node: `block`, `name`, `type`, `children`, `active_index`
+(the engine shows only that child; BOUNDS / VBO / INTERSECT include ALL
+children), `switch_flags`, `lod_data_ref` (`NiRangeLODData`, not decoded).
+A NiNode descendant not decoded (`FxWidget`, `FxButton`, `FxRadioButton`,
+`NiRoomGroup`, `NiWall`, `NiRoom`, `CsNiNode`; none in vanilla) is reported in
+`bounds.skipped` as "unsupported node type T". Textures order is unchanged
+(it follows block order, not the node walk). Boxes of 12 vanilla meshes change
+(shapes under a switch node now get the node chain).
+
 ## Build and link
 
 `cargo build --release -p nif-ffi` -> `.cargo-target/release/nif_ffi.lib`.
@@ -124,6 +142,7 @@ blocks below are checked against real output by `tests/sections.rs`
 
 ```
 { "aabb": { "min": [x,y,z], "max": [x,y,z] } | null,
+  "switch_nodes": [...],
   "aabb_visible_only": ... | null,
   "aabb_root_transform_applied": ... | null,
   "shapes":  [ { "block": i, "name": "", "type": "", "hidden": false, "skinned": false,
@@ -153,7 +172,8 @@ Decisions (deliberate, verified where stated):
 4. **`placement`**, how each shape was placed:
    - `node_chain`: unskinned, the parent chain above.
    - `orphan_own_transform`: not reachable from the root through a decoded node
-     (e.g. under an undecoded switch node); only its own transform.
+     (an unreferenced node subtree, or a parent of an undecoded node type); only its
+     own transform.
    - `skin_weighted`: skinned, the engine's bind pose per vertex:
      `sum_k w_k * boneWorld[i_k] * skinToBone[i_k] * overall * v`, weights
      normalised, bone worlds root-excluded like everything else. Weights come

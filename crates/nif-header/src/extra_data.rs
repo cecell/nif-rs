@@ -23,6 +23,32 @@ pub struct ObjectLinks {
     pub collision_ref: i32,
     /// `BSValueNode` payload; `None` for every other block type.
     pub value_node: Option<ValueNodeData>,
+    /// The fields a node type adds after the `NiNode` body (switch index, LOD
+    /// data ref, range bytes, ...); `None` for a non-node block.
+    pub node_tail: Option<NodeTail>,
+}
+
+/// Type-specific node fields (nif.xml, bsver 83 / 100); each is `None` for a
+/// node type that does not carry it. A switch / LOD node's children are ALL
+/// included in BOUNDS / VBO / INTERSECT (the game shows one child at a time:
+/// `switch_index` is the active one; an `NiLODNode` picks by distance through
+/// its `lod_data_ref` block), so a consumer wanting the active child reads this.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct NodeTail {
+    /// `NiSwitchFlags` (bit 0 update only visible, bit 1 update controllers).
+    pub switch_flags: Option<u16>,
+    /// `NiSwitchNode` active child index (position in the children list).
+    pub switch_index: Option<u32>,
+    /// `NiLODNode` LOD level data block ref (`NiRangeLODData`, not decoded).
+    pub lod_data_ref: Option<i32>,
+    /// `BSRangeNode` (and Blast / DamageStage / Debris) min, max, current.
+    pub range: Option<[u8; 3]>,
+    /// `NiBillboardNode` mode.
+    pub billboard_mode: Option<u16>,
+    /// `BSMultiBoundNode` multi-bound block ref.
+    pub multi_bound_ref: Option<i32>,
+    /// `BSMultiBoundNode` culling mode (`BSCPCullingType`).
+    pub culling_mode: Option<u32>,
 }
 
 /// The two fields a `BSValueNode` adds to a `NiNode` (an addon node's index
@@ -54,27 +80,77 @@ pub(crate) fn parse_object_links(
     r.skip(4 + 12 + 36 + 4)?;
     let collision_ref = r.i32()?;
     let mut value_node = None;
-    if type_name == "BSValueNode" {
+    let mut node_tail = None;
+    if crate::parser::is_node_type(type_name) {
         let n_children = r.u32()?;
         r.skip_items(n_children, 4)?;
-        let n_effects = r.u32()?;
+        let n_effects = r.u32()?; // NI_BS_LT_FO4: Skyrim streams always have it
         r.skip_items(n_effects, 4)?;
-        value_node = Some(ValueNodeData {
-            value: r.u32()?,
-            flags: r.u8()?,
-        });
-        if r.remaining() != 0 {
+        let mut t = NodeTail::default();
+        let mut checked = true;
+        match type_name {
+            "BSValueNode" => {
+                value_node = Some(ValueNodeData {
+                    value: r.u32()?,
+                    flags: r.u8()?,
+                });
+            }
+            "NiSwitchNode" | "NiLODNode" => {
+                t.switch_flags = Some(r.u16()?);
+                t.switch_index = Some(r.u32()?);
+                if type_name == "NiLODNode" {
+                    t.lod_data_ref = Some(r.i32()?);
+                }
+            }
+            "BSRangeNode" | "BSBlastNode" | "BSDamageStage" | "BSDebrisNode" => {
+                t.range = Some([r.u8()?, r.u8()?, r.u8()?]);
+            }
+            "BSMultiBoundNode" => {
+                t.multi_bound_ref = Some(r.i32()?);
+                t.culling_mode = Some(r.u32()?); // BS_GTE_SKY
+            }
+            "BSOrderedNode" => {
+                r.skip(16 + 1)?; // alpha sort bound (Vector4) + static bound (bool)
+            }
+            "NiSortAdjustNode" => {
+                r.skip(4)?; // sorting mode (the accumulator ref ends at 20.0.0.3)
+            }
+            "NiBillboardNode" => {
+                t.billboard_mode = Some(r.u16()?);
+            }
+            "BSTreeNode" => {
+                let n1 = r.u32()?;
+                r.skip_items(n1, 4)?;
+                let n2 = r.u32()?;
+                r.skip_items(n2, 4)?;
+            }
+            "BSMasterParticleSystem" => {
+                r.skip(2)?; // max emitter objects
+                let n = r.u32()?;
+                r.skip_items(n, 4)?;
+            }
+            // BSMultiBoundNode + an instance array whose element layout is not
+            // decoded: the prefix places the children, the tail is unverified.
+            "BSDistantObjectInstancedNode" => checked = false,
+            // NiNode, BSFadeNode, NiBone, NiCollisionSwitch, AvoidNode,
+            // RootCollisionNode, NiBSAnimationNode, NiBSParticleNode,
+            // BSLeafAnimNode, JPSJigsawNode: nif.xml adds no field.
+            _ => {}
+        }
+        if checked && r.remaining() != 0 {
             return r.malformed(format!(
-                "{} bytes after the BSValueNode fields",
+                "{} bytes after the {type_name} fields",
                 r.remaining()
             ));
         }
+        node_tail = Some(t);
     }
     Ok(ObjectLinks {
         extra_data_refs,
         controller_ref,
         collision_ref,
         value_node,
+        node_tail,
     })
 }
 

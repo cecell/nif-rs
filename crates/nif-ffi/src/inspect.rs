@@ -661,6 +661,49 @@ pub const UNSUPPORTED_SHAPE_TYPES: &[&str] = &[
     "BSSegmentedTriShape",
 ];
 
+/// Block types that derive from NiNode in nif.xml and that nif-header does NOT
+/// decode as nodes (they arrive as `NifBlock::Other`): a shape under one of
+/// these is an orphan. None occurs in vanilla Skyrim; reported, never silent.
+pub const UNSUPPORTED_NODE_TYPES: &[&str] = &[
+    "FxWidget",
+    "FxButton",
+    "FxRadioButton",
+    "NiRoomGroup",
+    "NiWall",
+    "NiRoom",
+    "CsNiNode",
+];
+
+/// Block types decoded as nodes (the complement of the above within the nif.xml
+/// NiNode family); the corpus test asserts every NiNode descendant is in
+/// exactly one list.
+pub const HANDLED_NODE_TYPES: &[&str] = &[
+    "NiNode",
+    "BSFadeNode",
+    "NiBillboardNode",
+    "BSLeafAnimNode",
+    "BSTreeNode",
+    "BSMultiBoundNode",
+    "BSOrderedNode",
+    "BSValueNode",
+    "BSBlastNode",
+    "BSDamageStage",
+    "BSDebrisNode",
+    "BSMasterParticleSystem",
+    "NiSwitchNode",
+    "NiLODNode",
+    "NiSortAdjustNode",
+    "NiBone",
+    "NiCollisionSwitch",
+    "AvoidNode",
+    "RootCollisionNode",
+    "NiBSAnimationNode",
+    "NiBSParticleNode",
+    "BSRangeNode",
+    "BSDistantObjectInstancedNode",
+    "JPSJigsawNode",
+];
+
 /// Block types the library decodes as shapes (the complement of the above
 /// within the nif.xml geometry family); the corpus test asserts that every
 /// geometry type seen is in exactly one list.
@@ -755,10 +798,48 @@ fn bounds_section(nif: &NifFile, extras: &NifExtras) -> Value {
             }));
         }
     }
+    // Same guard for nodes: an undecoded NiNode descendant parents shapes the
+    // walk cannot reach.
+    for (i, b) in nif.blocks.iter().enumerate() {
+        if let NifBlock::Other { block_type, .. } = b
+            && UNSUPPORTED_NODE_TYPES.contains(&block_type.as_str())
+        {
+            skipped.push(json!({
+                "block": i, "name": "", "type": block_type,
+                "reason": format!("unsupported node type {block_type}"),
+            }));
+        }
+    }
+    // Switch / LOD nodes: BOUNDS includes ALL children; the active child (switch
+    // index) and the LOD data block are reported so a consumer can pick one.
+    let mut switch_nodes = Vec::new();
+    for (i, b) in nif.blocks.iter().enumerate() {
+        let NifBlock::Node(n) = b else { continue };
+        let Some(t) = nif
+            .object_links
+            .get(i)
+            .and_then(|l| l.as_ref())
+            .and_then(|l| l.node_tail)
+        else {
+            continue;
+        };
+        if t.switch_index.is_some() {
+            switch_nodes.push(json!({
+                "block": i,
+                "name": n.name,
+                "type": n.block_type,
+                "children": n.children,
+                "active_index": t.switch_index,
+                "switch_flags": t.switch_flags,
+                "lod_data_ref": t.lod_data_ref,
+            }));
+        }
+    }
     if walk.depth_exceeded {
         skipped.push(json!({ "block": null, "name": "", "type": "", "reason": "scene_graph_depth_exceeded" }));
     }
     json!({
+        "switch_nodes": switch_nodes,
         "aabb": all.to_json(),
         "aabb_visible_only": visible.to_json(),
         "aabb_root_transform_applied": with_root.to_json(),
