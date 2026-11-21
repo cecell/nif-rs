@@ -426,6 +426,69 @@ struct Tally {
     changed: Vec<String>,
     changed_n: usize,
     switch_meshes: usize,
+    lod_nodes: usize,
+    lod_ranges_ok: usize,
+    lod_ranges_bad: Vec<String>,
+    lod_examples: Vec<String>,
+    /// Orphan classification: "detached subtree" / "no root node" / decode gap.
+    orphan_classes: BTreeMap<String, usize>,
+    skipped_reasons: BTreeMap<String, usize>,
+    /// Meshes whose `aabb_active_branch_only` differs from `aabb`.
+    active_differs: usize,
+}
+
+/// Why a shape is an orphan: walk its node parents up to the top. A top that
+/// is a node other than the root = a detached subtree; a shape no node lists
+/// is checked for any undecoded block whose raw bytes hold its index as a
+/// ref after a plausible children count (a decode gap would show there).
+fn classify_orphan(nif: &NifFile, bi: usize) -> String {
+    let parent_of = |c: usize| {
+        nif.blocks.iter().enumerate().find_map(|(pi, pb)| match pb {
+            NifBlock::Node(n) if n.children.contains(&(c as i32)) => Some(pi),
+            _ => None,
+        })
+    };
+    let root = nif
+        .blocks
+        .iter()
+        .position(|b| matches!(b, NifBlock::Node(_)));
+    let mut top = bi;
+    let mut guard = 0;
+    while let Some(p) = parent_of(top) {
+        top = p;
+        guard += 1;
+        if guard > 512 {
+            return "cycle".into();
+        }
+    }
+    if top != bi {
+        let ty = nif.block_type_name(top).unwrap_or("?");
+        return format!("detached subtree (top #{top} {ty}, root {root:?})");
+    }
+    // No node lists it. Any NON-node block that might? (Other blocks whose
+    // raw bytes contain the index as an i32: a crude decode-gap detector.)
+    let needle = (bi as i32).to_le_bytes();
+    let holders: Vec<String> = nif
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| match b {
+            NifBlock::Other { block_type, raw }
+                if !block_type.starts_with("bhk")
+                    && !block_type.starts_with("hk")
+                    && raw.windows(4).any(|w| w == needle) =>
+            {
+                Some(format!("#{i} {block_type}"))
+            }
+            _ => None,
+        })
+        .collect();
+    let ty = nif.block_type_name(bi).unwrap_or("?");
+    if Some(bi) < root || root.is_none() {
+        format!("{ty} before any node / no node (shape-as-root file); ref-holders {holders:?}")
+    } else {
+        format!("{ty} listed by no node; ref-holders {holders:?}")
+    }
 }
 
 fn sweep_one(name: &str, bytes: &[u8], t: &mut Tally) {
@@ -442,9 +505,29 @@ fn sweep_one(name: &str, bytes: &[u8], t: &mut Tally) {
         match b {
             NifBlock::Node(n) => {
                 *t.node_types.entry(n.block_type.clone()).or_default() += 1;
-                if nif.object_links.get(i).and_then(|l| l.as_ref()).is_none() {
-                    t.node_links_missing
-                        .push(format!("{name} #{i} {}", n.block_type));
+                match nif.object_links.get(i).and_then(|l| l.as_ref()) {
+                    None => t
+                        .node_links_missing
+                        .push(format!("{name} #{i} {} (no links)", n.block_type)),
+                    Some(l) => {
+                        if let Some(e) = &l.node_tail_error {
+                            t.node_links_missing
+                                .push(format!("{name} #{i} {}: {e}", n.block_type));
+                        }
+                    }
+                }
+                if n.block_type == "NiLODNode" {
+                    t.lod_nodes += 1;
+                    match nif.lod_ranges(i) {
+                        Some(Ok(d)) if d.ranges.len() == n.children.len() => {
+                            t.lod_ranges_ok += 1;
+                            if t.lod_examples.len() < 5 {
+                                t.lod_examples
+                                    .push(format!("{name} #{i}: {:?} {:?}", d.center, d.ranges));
+                            }
+                        }
+                        other => t.lod_ranges_bad.push(format!("{name} #{i}: {other:?}")),
+                    }
                 }
             }
             NifBlock::Other { block_type, .. }
@@ -497,8 +580,16 @@ fn sweep_one(name: &str, bytes: &[u8], t: &mut Tally) {
             } else {
                 format!("parents {parents:?}")
             };
+            let class = classify_orphan(&nif, bi);
+            let key = class
+                .split(['(', ';'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            *t.orphan_classes.entry(key).or_default() += 1;
             t.orphans_after
-                .push(format!("{name} #{bi} {} {tail}", s["type"]));
+                .push(format!("{name} #{bi} {} {tail} => {class}", s["type"]));
         }
         let old_orphan = !reach_old[bi];
         let mut lo = [
@@ -543,6 +634,14 @@ fn sweep_one(name: &str, bytes: &[u8], t: &mut Tally) {
     t.orphan_meshes_after += usize::from(after > 0);
     if !v["bounds"]["switch_nodes"].as_array().unwrap().is_empty() {
         t.switch_meshes += 1;
+        if v["bounds"]["aabb"] != v["bounds"]["aabb_active_branch_only"] {
+            t.active_differs += 1;
+        }
+    }
+    for s in v["bounds"]["skipped"].as_array().unwrap() {
+        let r = s["reason"].as_str().unwrap_or("");
+        let key = r.split(':').next().unwrap_or("").to_string();
+        *t.skipped_reasons.entry(key).or_default() += 1;
     }
     if moved && v["bounds"]["aabb"].is_object() {
         let new_min: Vec<f64> = (0..3)
@@ -557,7 +656,7 @@ fn sweep_one(name: &str, bytes: &[u8], t: &mut Tally) {
         });
         if differs {
             t.changed_n += 1;
-            if t.changed.len() < 6 {
+            if t.changed.len() < 40 {
                 t.changed.push(format!(
                     "{name}: old {old_min:?}..{old_max:?} new {new_min:?}..{new_max:?}"
                 ));
@@ -580,11 +679,24 @@ fn report(label: &str, t: &Tally) {
         t.orphan_meshes_after,
         t.orphans_after.len()
     );
+    eprintln!("orphan classes: {:?}", t.orphan_classes);
+    for o in &t.orphans_after[..t.orphans_after.len().min(40)] {
+        eprintln!("  orphan {o}");
+    }
     eprintln!(
-        "orphans remaining: {:?}",
-        &t.orphans_after[..t.orphans_after.len().min(20)]
+        "meshes with switch/LOD nodes: {} (aabb_active_branch_only != aabb in {})",
+        t.switch_meshes, t.active_differs
     );
-    eprintln!("meshes with switch/LOD nodes: {}", t.switch_meshes);
+    eprintln!(
+        "NiLODNode blocks: {}, NiRangeLODData decoded with one level per child: {}; bad {:?}",
+        t.lod_nodes,
+        t.lod_ranges_ok,
+        &t.lod_ranges_bad[..t.lod_ranges_bad.len().min(10)]
+    );
+    for e in &t.lod_examples {
+        eprintln!("  lod {e}");
+    }
+    eprintln!("skipped reasons: {:?}", t.skipped_reasons);
     eprintln!("node types: {:?}", t.node_types);
     eprintln!(
         "unsupported node blocks: {} {:?}",
@@ -647,7 +759,163 @@ fn corpus_sweep_nodes() {
         "node tails off by a byte: {:?}",
         &bsa.node_links_missing[..bsa.node_links_missing.len().min(10)]
     );
+    assert!(
+        bsa.lod_ranges_bad.is_empty(),
+        "{:?}",
+        &bsa.lod_ranges_bad[..bsa.lod_ranges_bad.len().min(10)]
+    );
     assert!(bsa.meshes >= 22_000);
+}
+
+/// A transform walk written here, independent of the library: compose
+/// `T * R * S` up the node parents to the root (root's own transform
+/// excluded), apply to the shape's vertices.
+fn manual_world_points(nif: &NifFile, bi: usize) -> Option<Vec<[f64; 3]>> {
+    let NifBlock::Shape(s) = nif.block(bi)? else {
+        return None;
+    };
+    let parent_of = |c: usize| {
+        nif.blocks.iter().enumerate().find_map(|(pi, pb)| match pb {
+            NifBlock::Node(n) if n.children.contains(&(c as i32)) => Some(pi),
+            _ => None,
+        })
+    };
+    let root = nif
+        .blocks
+        .iter()
+        .position(|b| matches!(b, NifBlock::Node(_)))?;
+    // chain of (rotation, translation, scale), shape first
+    let mut chain = vec![(s.rotation, s.translation, s.scale)];
+    let mut cur = bi;
+    while let Some(p) = parent_of(cur) {
+        if p == root {
+            break;
+        }
+        let NifBlock::Node(n) = &nif.blocks[p] else {
+            unreachable!()
+        };
+        chain.push((n.rotation, n.translation, n.scale));
+        cur = p;
+    }
+    parent_of(cur)?; // must reach the root (else it is an orphan)
+    Some(
+        s.verts
+            .iter()
+            .map(|v| {
+                let mut p = [v[0] as f64, v[1] as f64, v[2] as f64];
+                for (m, t, sc) in &chain {
+                    let q = [p[0] * *sc as f64, p[1] * *sc as f64, p[2] * *sc as f64];
+                    p = [0, 1, 2].map(|r| {
+                        m[r * 3] as f64 * q[0]
+                            + m[r * 3 + 1] as f64 * q[1]
+                            + m[r * 3 + 2] as f64 * q[2]
+                            + t[r] as f64
+                    });
+                }
+                p
+            })
+            .collect(),
+    )
+}
+
+/// The two Batch F examples: the new per-shape boxes equal an independent
+/// transform walk AND the nif_vbo positions; print what each switch child holds.
+#[test]
+#[ignore = "reads vanilla BSAs (SKYRIM_DATA_PATH)"]
+fn batch_f_examples_match_an_independent_walk() {
+    let data = PathBuf::from(std::env::var("SKYRIM_DATA_PATH").expect("SKYRIM_DATA_PATH"));
+    let arcs: Vec<_> = ["Skyrim - Meshes0.bsa", "Skyrim - Meshes1.bsa"]
+        .iter()
+        .filter_map(|a| bsa_reader::BsaArchive::open(&data.join(a)).ok())
+        .collect();
+    for p in [
+        "meshes\\dlc01\\plants\\dlc1houseingrdglowplant01.nif",
+        "meshes\\landscape\\trees\\treepineforeststump02amshrm.nif",
+        "meshes\\plants\\floracabbage01.nif",
+    ] {
+        let Some(bytes) = arcs.iter().find_map(|a| a.extract(p).ok()) else {
+            // Path guess may be wrong: search by file name.
+            let fname = p.rsplit('\\').next().unwrap();
+            let hit = arcs.iter().find_map(|a| {
+                a.folder_entries_recursive("meshes")
+                    .into_iter()
+                    .find(|e| e.filename.eq_ignore_ascii_case(fname))
+                    .and_then(|e| a.extract(&e.filepath).ok().map(|b| (e.filepath.clone(), b)))
+            });
+            let (fp, _) = hit.as_ref().expect(fname);
+            panic!("{p} not found; it is at {fp}");
+        };
+        let nif = NifFile::from_bytes(&bytes, "").unwrap();
+        let v = inspect(&bytes, WHAT_BOUNDS).unwrap();
+        let b = &v["bounds"];
+        eprintln!("== {p}");
+        eprintln!(
+            "   aabb {} | active-branch {}",
+            b["aabb"], b["aabb_active_branch_only"]
+        );
+        for sw in b["switch_nodes"].as_array().unwrap() {
+            eprintln!("   switch {sw}");
+        }
+        let vbo = nif_ffi::vbo::vbo(&bytes, 0).unwrap();
+        for s in b["shapes"].as_array().unwrap() {
+            let bi = s["block"].as_u64().unwrap() as usize;
+            let pts = manual_world_points(&nif, bi).expect("reaches the root");
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for q in &pts {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(q[k]);
+                    hi[k] = hi[k].max(q[k]);
+                }
+            }
+            for k in 0..3 {
+                let a = s["aabb"]["min"][k].as_f64().unwrap();
+                let z = s["aabb"]["max"][k].as_f64().unwrap();
+                assert!(
+                    (a - lo[k]).abs() < 1e-3 && (z - hi[k]).abs() < 1e-3,
+                    "{p} #{bi}"
+                );
+            }
+            // nif_vbo positions (first attribute, f32x3) for the same shape.
+            let ls = vbo.layout["shapes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|l| l["block"] == bi as u64)
+                .expect("vbo shape");
+            let (off, n, stride) = (
+                ls["vertex_offset"].as_u64().unwrap() as usize,
+                ls["vertex_count"].as_u64().unwrap() as usize,
+                ls["stride"].as_u64().unwrap() as usize,
+            );
+            for i in 0..n {
+                for k in 0..3 {
+                    let at = off + i * stride + k * 4;
+                    let c = f32::from_le_bytes(vbo.blob[at..at + 4].try_into().unwrap()) as f64;
+                    assert!(c >= lo[k] - 1e-3 && c <= hi[k] + 1e-3, "{p} #{bi} vbo");
+                }
+            }
+            let parent = nif.blocks.iter().enumerate().find_map(|(pi, pb)| match pb {
+                NifBlock::Node(x) if x.children.contains(&(bi as i32)) => {
+                    Some(format!("#{pi} {} {:?}", x.block_type, x.name))
+                }
+                _ => None,
+            });
+            eprintln!(
+                "   #{bi} {} {:?} parent {parent:?} active {} hidden {} min [{:.1} {:.1} {:.1}] max [{:.1} {:.1} {:.1}] (manual walk + vbo agree)",
+                s["type"].as_str().unwrap(),
+                s["name"].as_str().unwrap(),
+                s["active_branch"],
+                s["hidden"],
+                lo[0],
+                lo[1],
+                lo[2],
+                hi[0],
+                hi[1],
+                hi[2]
+            );
+        }
+    }
 }
 
 /// The 3 vanilla orphans left (fxdragoncrashfurrow01.nif): explain WHY.
