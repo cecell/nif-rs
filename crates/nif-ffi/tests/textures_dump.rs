@@ -3,17 +3,26 @@
 //! file builds against an older nif-ffi: Batch F (1.5.0) proved "textures
 //! order unchanged" by diffing this dump from the base commit against the new
 //! code, not by reading code.
-//! `NIF_TEX_DUMP=<file> cargo test -p nif-ffi --release --test textures_dump -- --ignored`
+//! `cargo test -p nif-ffi --release --test textures_dump -- --ignored --nocapture`
+//! (writes `<CARGO_TARGET_TMPDIR>/textures_dump_<version>.txt`, or `$NIF_TEX_DUMP`).
 
 use nif_ffi::inspect::{WHAT_TEXTURES, inspect};
 use std::io::Write;
 use std::path::PathBuf;
 
 #[test]
-#[ignore = "reads vanilla BSAs (SKYRIM_DATA_PATH) and writes $NIF_TEX_DUMP"]
+#[ignore = "reads vanilla BSAs (SKYRIM_DATA_PATH) and writes a dump file"]
 fn dump_vanilla_textures() {
     let data = PathBuf::from(std::env::var("SKYRIM_DATA_PATH").expect("SKYRIM_DATA_PATH"));
-    let out = std::env::var("NIF_TEX_DUMP").expect("NIF_TEX_DUMP");
+    // $NIF_TEX_DUMP, else <cargo tmp>/textures_dump_<crate version>.txt (so the
+    // base and the new build write different files without an env var).
+    let out = std::env::var("NIF_TEX_DUMP").unwrap_or_else(|_| {
+        format!(
+            "{}/textures_dump_{}.txt",
+            env!("CARGO_TARGET_TMPDIR"),
+            env!("CARGO_PKG_VERSION")
+        )
+    });
     let mut f = std::io::BufWriter::new(std::fs::File::create(&out).unwrap());
     let mut n = 0usize;
     for a in ["Skyrim - Meshes0.bsa", "Skyrim - Meshes1.bsa"] {
