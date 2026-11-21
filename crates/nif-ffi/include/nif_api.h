@@ -16,9 +16,9 @@
  * Static CRT (/MT): build the library with RUSTFLAGS=-C target-feature=+crt-static
  * (or CARGO_ENCODED_RUSTFLAGS, or rustflags for [target.x86_64-pc-windows-msvc]
  * in the CONSUMER's own .cargo/config.toml; this repo carries no such config),
- * into its OWN target dir, never mixed with a /MD build.  The staticlib then
- * should ask for libcmt instead of msvcrt (/MT consumers only; see the README
- * for the measured native-static-libs line).  The check is
+ * into its OWN target dir, never mixed with a /MD build.  Measured 2026-11-20:
+ *   kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib /defaultlib:libcmt
+ * (/MT consumers only).  The check is
  * tests/c_smoke/build_and_run.bat mt (smoke.cpp /MT, and dumpbin finds no
  * dynamic CRT import in the exe).  Nothing but plain bytes and nif_free() crosses the
  * boundary, so a CRT mismatch would not corrupt memory, but /MT + /MD in one

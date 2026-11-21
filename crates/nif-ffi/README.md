@@ -63,11 +63,11 @@ config rustflags, it does not add to them). Use a separate target dir per
 flavour: the two do not share artifacts and cargo would rebuild everything on
 every switch. `tests/c_smoke/build_and_run.bat mt` does exactly this (target
 dir `<target>-mt`, smoke.cpp `/MT`) and then checks with `dumpbin /dependents`
-that the exe imports no dynamic CRT DLL. **Status: the `mt` mode of the .bat
-is written but NOT run by the agent that wrote it** (cargo rustc and a shell
-launch of the exe were denied in its sandbox), so the
-`--print native-static-libs` output of the two flavours is not measured here;
-run `build_and_run.bat` and `build_and_run.bat mt` once. (The review fixed a
+that the exe imports no dynamic CRT DLL. **Status (2026-11-20, render session):
+both `build_and_run.bat` and `build_and_run.bat mt` PASS** (MSVC 14.44, launched
+from Git Bash). Measured `--print native-static-libs`:
+`/MD`: `kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib /defaultlib:msvcrt`;
+`/MT` (crt-static): `kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib /defaultlib:libcmt`. (The review fixed a
 cmd delayed-expansion bug in the first `mt` draft: `CARGO_TARGET_DIR` was set
 inside a `( )` block from `%TD%`, which expands when the block is parsed, so
 cargo built into the /MD target dir while `cl` linked from `<target>-mt`.) Mixing a /MT exe with
