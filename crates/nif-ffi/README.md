@@ -435,6 +435,11 @@ Decisions:
    (Sutherland-Hodgman against the six box faces), emitted with both windings
    because a plane has no thickness; a plane that misses its own box, or has a
    zero / non-finite normal, gives no triangles and a line in `unsupported`.
+   **Effect on `occluder-solver` (measured, vanilla BSAs):** Batch E adds
+   triangles to exactly ONE solid-layer object, this plane (layer 1 STATIC,
+   4 triangles, a flat quad at z -0.589 units); the 3 needle capsules below
+   are all on layer WEAPON (not solid), so they do not reach the solid-layer
+   input. Pinned by `tests/batch_e_probe.rs` (ignored).
    **Degenerate convex hulls:** the hull of the stored vertices is empty when
    they are coincident or collinear within 1e-5 of their extent. Measured on
    the 3 vanilla meshes (`meshes\weapons\daedric\daedricmace.nif`,
@@ -483,6 +488,9 @@ Decisions:
    body` line in `unsupported`), and `occluder-solver` consumes the triangles.
    Count note for consumers: the library reports one entry per BLOCK; a
    skeleton carries two phantoms, so a per-block count exceeds a per-mesh one.
+   Measured on the vanilla BSAs: 185 phantom blocks in 169 meshes (the
+   consumer's 169 is meshes), and 6 `bhkBallSocketConstraintChain` blocks in
+   5 meshes (`traptripwire01.nif` has two).
 8. **Caps.** At most 1,048,576 collision triangles per file (the rest are
    dropped, with a line in `unsupported`), 4,096 vertices per convex hull,
    4,096 shape visits per object and 50,000 per file.

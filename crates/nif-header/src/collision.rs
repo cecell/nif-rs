@@ -2803,6 +2803,22 @@ mod tests {
         let (tris, what) = degenerate_hull_shape(&v, 0.05).expect("needle with a radius");
         assert!(!tris.is_empty());
         assert_eq!(what, "collinear points");
+        // Orientation and length: the swept segment runs along Y between the
+        // extreme points (y -0.2191 .. 0.2718), inflated by the radius at both
+        // ends and sideways; never wider than the radius around the axis.
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in tris.iter().flatten() {
+            for a in 0..3 {
+                lo[a] = lo[a].min(p[a]);
+                hi[a] = hi[a].max(p[a]);
+            }
+        }
+        assert!((lo[1] - (-0.219_077_83 - 0.05)).abs() < 1e-5, "{lo:?}");
+        assert!((hi[1] - (0.271_829_72 + 0.05)).abs() < 1e-5, "{hi:?}");
+        for a in [0, 2] {
+            assert!(hi[a] - lo[a] <= 0.1 + 1e-5, "axis {a}: {lo:?}..{hi:?}");
+            assert!(hi[a] - lo[a] >= 0.07, "axis {a}: {lo:?}..{hi:?}");
+        }
         // No usable radius, or junk input: None, so the caller reports it.
         assert!(degenerate_hull_shape(&v, 0.0).is_none());
         assert!(degenerate_hull_shape(&v, f32::NAN).is_none());
