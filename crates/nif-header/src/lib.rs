@@ -32,11 +32,17 @@ use std::fs::File;
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 
+mod blockread;
 mod blocks;
+pub mod collision;
 mod compat;
+pub mod edit;
 mod error;
+pub mod extra_data;
 mod parser;
+pub mod solid;
 
+pub use blockread::BlockDecodeError;
 #[allow(deprecated)]
 pub use blocks::SHADER_TYPE_HAIR_TINT;
 pub use blocks::{
@@ -44,12 +50,184 @@ pub use blocks::{
     NifSkinInstanceBlock, NifSkinPartitionBlock, NifTextureSetBlock, Rgba, SHADER_TYPE_FACE_TINT,
     SHADER_TYPE_TRAILING_TINT, SkinTransform, Vec3, is_hidden_flag,
 };
+pub use collision::{Aabb, HAVOK_TO_UNITS, Tri};
 pub use compat::{
-    LE_ONLY_BLOCK_TYPES, NifCompat, NifEngine, SSE_ONLY_BLOCK_TYPES, check_compat, format_version,
+    BS_VERSION_SKYRIM_LE, BS_VERSION_SKYRIM_SE, LE_ONLY_BLOCK_TYPES, NifCompat, NifEngine,
+    SSE_ONLY_BLOCK_TYPES, check_compat, format_version,
 };
 pub use error::{NifError, Result};
+pub use extra_data::ObjectLinks;
+pub use parser::{decode_nif_string, encode_nif_string};
 
-use parser::{compute_normals, parse_block, parse_header, read_block_bodies_from_cursor};
+use parser::{
+    compute_normals, parse_block, parse_dismember_parts, parse_header, parse_skin_data_weights,
+    peek_lighting_shader_ident, peek_name_index, read_block_bodies_from_cursor,
+};
+
+/// Texture slot 6 holds a `...FaceGenData\FaceTint\...` path (the old derived
+/// Face_Tint test, see [`NifFile::legacy_shader_type_hint`]).
+fn is_face_tint_texture_set(textures: Option<&[String]>) -> bool {
+    textures.and_then(|t| t.get(6)).is_some_and(|p| {
+        let lower = p.to_ascii_lowercase();
+        lower.contains("facegendata") && lower.contains("facetint")
+    })
+}
+
+/// The version triple of a NIF, read without decoding anything else (see
+/// [`peek_versions`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NifVersions {
+    /// Raw 32-bit NIF version (`0x14020007` = 20.2.0.7).
+    pub version: u32,
+    /// `user_version`; `None` when `version` is not 20.2.0.7 (older layouts
+    /// are not read).
+    pub user_version: Option<u32>,
+    /// `user_version_2` / BS version; `None` when `version` is not 20.2.0.7.
+    pub user_version_2: Option<u32>,
+}
+
+/// Read only the export string and version fields of `data`. Used to reject an
+/// unsupported format cleanly before any block is decoded. Errors only when the
+/// bytes are not a NIF header at all or are cut short.
+pub fn peek_versions(data: &[u8]) -> Result<NifVersions> {
+    let bad = |reason: &str| NifError::InvalidFormat {
+        reason: reason.to_string(),
+    };
+    let window = &data[..data.len().min(257)];
+    let nl = window
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or_else(|| bad("no export-string line terminator within 256 bytes"))?;
+    let line = &data[..nl];
+    if !line.starts_with(b"Gamebryo") && !line.starts_with(b"NetImmerse") {
+        return Err(bad("expected Gamebryo/NetImmerse export string"));
+    }
+    let rd = |pos: usize| -> Option<u32> {
+        data.get(pos..pos + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let mut p = nl + 1;
+    let version = rd(p).ok_or_else(|| bad("truncated before the version field"))?;
+    p += 4;
+    if version != 0x1402_0007 {
+        return Ok(NifVersions {
+            version,
+            user_version: None,
+            user_version_2: None,
+        });
+    }
+    p += 1; // endianness byte
+    let user_version = rd(p).ok_or_else(|| bad("truncated before user_version"))?;
+    p += 4 + 4; // user_version, num_blocks
+    let user_version_2 = rd(p).ok_or_else(|| bad("truncated before user_version_2"))?;
+    Ok(NifVersions {
+        version,
+        user_version: Some(user_version),
+        user_version_2: Some(user_version_2),
+    })
+}
+
+/// Declared `(num_blocks, num_strings)` of a 20.2.0.7 NIF header, read by
+/// skipping (no allocation), so a caller can refuse an absurd count before
+/// [`NifFile::from_bytes`] builds per-block / per-string tables. `None` when
+/// the header is not 20.2.0.7 or is cut short before the string count.
+pub fn peek_counts(data: &[u8]) -> Option<(u32, u32)> {
+    let nl = data.iter().take(257).position(|&b| b == b'\n')?;
+    let u32_at = |p: usize| -> Option<u32> {
+        data.get(p..p.checked_add(4)?)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let mut p = nl + 1;
+    if u32_at(p)? != 0x1402_0007 {
+        return None;
+    }
+    p += 1 + 4 + 4; // version, endian, user_version
+    let num_blocks = u32_at(p)?;
+    let bs = u32_at(p + 4)?;
+    p += 8;
+    // BSStreamHeader short strings: author, [process script], export, [max filepath].
+    let shorts = 2 + usize::from(bs < 131) + usize::from(bs >= 103);
+    for _ in 0..shorts {
+        p = p.checked_add(1 + *data.get(p)? as usize)?;
+    }
+    let num_types = u16::from_le_bytes([*data.get(p)?, *data.get(p + 1)?]);
+    p += 2;
+    for _ in 0..num_types {
+        p = p.checked_add(4)?.checked_add(u32_at(p)? as usize)?;
+    }
+    p = p.checked_add((num_blocks as usize).checked_mul(6)?)?;
+    let num_strings = u32_at(p)?;
+    Some((num_blocks, num_strings))
+}
+
+/// One `BSDismemberSkinInstance` partition entry (nif.xml `BodyPartList`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyPartEntry {
+    /// `BSPartFlag` bits (`Part Flag`).
+    pub part_flag: u16,
+    /// `BSDismemberBodyPartType` (`Body Part`) -- the biped body-part slot.
+    pub body_part: u16,
+}
+
+/// Body-part partitions of one `BSDismemberSkinInstance` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DismemberInfo {
+    /// Block index of the skin instance.
+    pub block: usize,
+    /// Its partitions in file order.
+    pub parts: Vec<BodyPartEntry>,
+}
+
+/// Identity of a shader-property block that the main decode does not keep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShaderIdent {
+    /// Block index.
+    pub block: usize,
+    /// Block type string.
+    pub block_type: String,
+    /// On-disk Skyrim `BSLightingShaderType` (first u32 of a
+    /// `BSLightingShaderProperty`); `None` for other shader types.
+    pub skyrim_shader_type: Option<u32>,
+    /// String-table index of the shader's real `Name` (`-1` = none).
+    pub name_index: i32,
+    /// Resolved name (may be empty); a `.bgsm`/`.bgem` path in Fallout-style files.
+    pub name: String,
+}
+
+/// A block's `NiObjectNET` name as a string-table reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameRef {
+    /// Block index.
+    pub block: usize,
+    /// Block type string.
+    pub block_type: String,
+    /// String-table index (`-1` = none).
+    pub string_index: i32,
+}
+
+/// Extra facts read straight from block bodies by [`NifFile::scan_extras`]
+/// (kept out of [`NifBlock`] so that struct stays source-compatible).
+#[derive(Debug, Clone, Default)]
+pub struct NifExtras {
+    /// Every `BSDismemberSkinInstance` with its partitions.
+    pub dismember: Vec<DismemberInfo>,
+    /// Every shader-property block's true identity.
+    pub shaders: Vec<ShaderIdent>,
+    /// Name references of node / shape blocks.
+    pub names: Vec<NameRef>,
+    /// Per-bone vertex weights of every `NiSkinData` that stores them (LE).
+    pub skin_weights: Vec<SkinDataWeights>,
+}
+
+/// Per-bone vertex weights of one `NiSkinData` block (see
+/// [`NifExtras::skin_weights`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkinDataWeights {
+    /// Block index of the `NiSkinData`.
+    pub block: usize,
+    /// For bone j (same order as the skin instance's bones): `(vertex, weight)`.
+    pub per_bone: Vec<Vec<(u16, f32)>>,
+}
 
 /// A fully-parsed NIF file: header metadata plus the decoded block list.
 ///
@@ -65,8 +243,8 @@ pub struct NifFile {
     pub version: u32,
     /// `user_version` header field (typically `12` for Skyrim).
     pub user_version: u32,
-    /// `user_version_2` (also called `bs_version`) — `100` for LE,
-    /// `130` for SSE.
+    /// `user_version_2` (also called `bs_version`) — `83` for Skyrim LE,
+    /// `100` for Skyrim SE (`130` is Fallout 4).
     pub user_version_2: u32,
     /// Decoded block list in on-disk order.
     pub blocks: Vec<NifBlock>,
@@ -79,6 +257,10 @@ pub struct NifFile {
     pub block_type_indices: Vec<u16>,
     /// Per-block body size in bytes (straight from the NIF header).
     pub block_sizes: Vec<u32>,
+    /// Per-block `NiObjectNET` extra-data refs and `NiAVObject` collision ref
+    /// (plus the `BSValueNode` payload) for node / shape blocks; `None` for
+    /// every other block. Parallel to [`NifFile::blocks`].
+    pub object_links: Vec<Option<ObjectLinks>>,
 }
 
 impl NifFile {
@@ -97,6 +279,90 @@ impl NifFile {
         let mut nif = Self::parse(&mut cursor)?;
         nif.filepath = PathBuf::from(name);
         Ok(nif)
+    }
+
+    /// Re-read `data` for facts the decoded blocks do not keep: dismember
+    /// body-part partitions, the true shader type / name of each shader
+    /// property, and node/shape name references. Bounds-checked like
+    /// [`NifFile::from_bytes`]; a block whose body is too short for its
+    /// decode is skipped rather than failing the whole scan.
+    pub fn scan_extras(data: &[u8]) -> Result<NifExtras> {
+        let mut cursor = Cursor::new(data);
+        let header = parse_header(&mut cursor)?;
+        let bodies = read_block_bodies_from_cursor(&mut cursor, &header)?;
+        let mut out = NifExtras::default();
+        for (i, body) in bodies.iter().enumerate() {
+            let Some(type_name) = header
+                .block_type_indices
+                .get(i)
+                .and_then(|&t| header.block_types.get(t as usize))
+            else {
+                continue;
+            };
+            let resolve = |idx: i32| -> String {
+                usize::try_from(idx)
+                    .ok()
+                    .and_then(|u| header.strings.get(u))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            match type_name.as_str() {
+                "NiSkinData" => {
+                    if let Ok(Some(per_bone)) = parse_skin_data_weights(body) {
+                        out.skin_weights
+                            .push(SkinDataWeights { block: i, per_bone });
+                    }
+                }
+                "BSDismemberSkinInstance" => {
+                    if let Ok(parts) = parse_dismember_parts(body) {
+                        out.dismember.push(DismemberInfo {
+                            block: i,
+                            parts: parts
+                                .into_iter()
+                                .map(|(part_flag, body_part)| BodyPartEntry {
+                                    part_flag,
+                                    body_part,
+                                })
+                                .collect(),
+                        });
+                    }
+                }
+                "BSLightingShaderProperty" => {
+                    if let Some((t, n)) = peek_lighting_shader_ident(body) {
+                        out.shaders.push(ShaderIdent {
+                            block: i,
+                            block_type: type_name.clone(),
+                            skyrim_shader_type: Some(t),
+                            name_index: n,
+                            name: resolve(n),
+                        });
+                    }
+                }
+                "BSEffectShaderProperty" => {
+                    if let Some(n) = peek_name_index(body) {
+                        out.shaders.push(ShaderIdent {
+                            block: i,
+                            block_type: type_name.clone(),
+                            skyrim_shader_type: None,
+                            name_index: n,
+                            name: resolve(n),
+                        });
+                    }
+                }
+                _ => {
+                    if parser::has_net_name(type_name)
+                        && let Some(n) = peek_name_index(body)
+                    {
+                        out.names.push(NameRef {
+                            block: i,
+                            block_type: type_name.clone(),
+                            string_index: n,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Borrow the block at `idx`, if any.
@@ -259,10 +525,31 @@ impl NifFile {
                 });
             }
             let type_name = &header.block_types[type_idx];
-            let block = parse_block(type_name, body, &header.strings, header.user_version_2)?;
+            let block = parse_block(type_name, body, &header.strings, header.user_version_2)
+                .map_err(|e| match e {
+                    // Name the block, so a damaged file can be diagnosed.
+                    NifError::InvalidFormat { reason } => NifError::InvalidFormat {
+                        reason: format!("block {i} ({type_name}): {reason}"),
+                    },
+                    other => other,
+                })?;
             blocks.push(block);
         }
 
+        let object_links: Vec<Option<ObjectLinks>> = bodies
+            .iter()
+            .enumerate()
+            .map(|(i, body)| {
+                let type_name = header
+                    .block_types
+                    .get(header.block_type_indices[i] as usize)?;
+                if parser::has_net_name(type_name) {
+                    extra_data::parse_object_links(i, type_name, body).ok()
+                } else {
+                    None
+                }
+            })
+            .collect();
         let mut nif = NifFile {
             filepath: PathBuf::new(),
             version: header.version,
@@ -273,6 +560,7 @@ impl NifFile {
             block_types: header.block_types,
             block_type_indices: header.block_type_indices,
             block_sizes: header.block_sizes,
+            object_links,
         };
         nif.resolve_tri_shape_data();
         nif.resolve_skinned_shapes();
@@ -280,23 +568,41 @@ impl NifFile {
         Ok(nif)
     }
 
-    /// Derive [`NifShaderBlock::shader_type`] (`SHADER_TYPE_FACE_TINT` /
-    /// `SHADER_TYPE_TRAILING_TINT`) from evidence nif-header CAN decode
-    /// reliably, since the real on-disk shader-type field isn't reliably
-    /// positioned for shipped SSE `BSLightingShaderProperty` bodies (see that
-    /// field's doc). Two passes:
-    ///   1. A shader whose `BSShaderTextureSet` texture slot 6 (0-indexed)
-    ///      holds a `...FaceGenData\FaceTint\...` path is marked Face_Tint.
-    ///   2. A shader that tentatively decoded a trailing
-    ///      [`NifShaderBlock::trailing_tint_color`] (see `parser::parse_shader`)
-    ///      is confirmed (marked [`SHADER_TYPE_TRAILING_TINT`] — Hair_Tint OR
-    ///      Skin_Tint, see that constant's doc) only when its texture set's
-    ///      env-map slots (4 = cubemap, 5 = mask) are BOTH empty — this rules
-    ///      out an Eye_Envmap shape, whose different (undecoded) field layout
-    ///      can coincidentally leave the same 12-byte remainder. A shader
-    ///      that fails this check has its speculative `trailing_tint_color`
-    ///      cleared rather than reported as a plausible-looking but wrong
-    ///      colour.
+    /// Confirm or clear each shader's speculative
+    /// [`NifShaderBlock::trailing_tint_color`] (see `parser::parse_shader`): it
+    /// is kept only when the texture set's env-map slots (4 = cubemap,
+    /// 5 = mask) are BOTH empty, which rules out an Eye_Envmap shape whose
+    /// different field layout can coincidentally leave the same 12-byte
+    /// remainder.
+    ///
+    /// Until 2026-11-20 this also OVERWROTE [`NifShaderBlock::shader_type`]
+    /// with a derived Face_Tint (4, from a `FaceGenData\FaceTint` slot-6
+    /// texture) or trailing-tint (6) marker, because the on-disk type was
+    /// believed unreadable. It is the first u32 of the body and is now decoded,
+    /// so the derived markers are no longer written; the old passes are kept
+    /// below only as the comparison the real-mesh sweep reports.
+    /// The value [`NifShaderBlock::shader_type`] held before 2026-11-20, when it
+    /// was derived instead of decoded: [`SHADER_TYPE_FACE_TINT`] for a
+    /// `FaceGenData\FaceTint` slot-6 texture, [`SHADER_TYPE_TRAILING_TINT`] when a
+    /// trailing tint colour survived, else 0. For callers migrating off it and
+    /// for the real-mesh comparison; new code should read `shader_type`.
+    pub fn legacy_shader_type_hint(&self, s: &NifShaderBlock) -> u32 {
+        let textures = match usize::try_from(s.texture_set_ref)
+            .ok()
+            .and_then(|i| self.blocks.get(i))
+        {
+            Some(NifBlock::TextureSet(ts)) => Some(ts.textures.as_slice()),
+            _ => None,
+        };
+        if is_face_tint_texture_set(textures) {
+            SHADER_TYPE_FACE_TINT
+        } else if s.trailing_tint_color.is_some() {
+            SHADER_TYPE_TRAILING_TINT
+        } else {
+            0
+        }
+    }
+
     fn resolve_shader_hints(&mut self) {
         fn texture_slots(blocks: &[NifBlock], texture_set_ref: i32) -> Option<&[String]> {
             if texture_set_ref < 0 {
@@ -314,38 +620,19 @@ impl NifFile {
                 .unwrap_or(true)
         };
 
-        let mut face_tint: Vec<usize> = Vec::new();
-        let mut hair_tint: Vec<usize> = Vec::new();
         let mut clear_hair_tint: Vec<usize> = Vec::new();
         for (i, block) in self.blocks.iter().enumerate() {
             let NifBlock::Shader(s) = block else {
                 continue;
             };
             let textures = texture_slots(&self.blocks, s.texture_set_ref);
-            let is_face_tint = textures.and_then(|t| t.get(6)).is_some_and(|p| {
-                let lower = p.to_ascii_lowercase();
-                lower.contains("facegendata") && lower.contains("facetint")
-            });
-            if is_face_tint {
-                face_tint.push(i);
-                continue;
+            if is_face_tint_texture_set(textures) {
+                continue; // a Face_Tint shader never had its tint cleared
             }
-            if s.trailing_tint_color.is_some() {
-                if slot_empty(textures, 4) && slot_empty(textures, 5) {
-                    hair_tint.push(i);
-                } else {
-                    clear_hair_tint.push(i);
-                }
-            }
-        }
-        for i in face_tint {
-            if let Some(NifBlock::Shader(s)) = self.blocks.get_mut(i) {
-                s.shader_type = blocks::SHADER_TYPE_FACE_TINT;
-            }
-        }
-        for i in hair_tint {
-            if let Some(NifBlock::Shader(s)) = self.blocks.get_mut(i) {
-                s.shader_type = blocks::SHADER_TYPE_TRAILING_TINT;
+            if s.trailing_tint_color.is_some()
+                && !(slot_empty(textures, 4) && slot_empty(textures, 5))
+            {
+                clear_hair_tint.push(i);
             }
         }
         for i in clear_hair_tint {

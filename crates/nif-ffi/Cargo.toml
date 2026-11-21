@@ -1,0 +1,17 @@
+[package]
+name = "nif-ffi"
+version = "1.4.0"
+edition = "2024"
+description = "C ABI static library over nif-header for the C++ plugin editor (skqeedit)"
+
+[lib]
+# staticlib = the deliverable (nif_ffi.lib). rlib so tests and other Rust code can link it.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+nif-header = { path = "../nif-header" }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# Read-only: the ignored FaceGen sweep reads vanilla meshes out of the BSAs.
+bsa-reader = { path = "../bsa-reader" }

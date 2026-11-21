@@ -25,7 +25,7 @@ pub enum NifError {
         version: u32,
         /// `user_version` field (typically `12` for Skyrim).
         user_version: u32,
-        /// `user_version_2` / `bs_version` (typically `100` for LE, `130` for SSE).
+        /// `user_version_2` / `bs_version` (`83` for Skyrim LE, `100` for Skyrim SE).
         user_version_2: u32,
     },
 
