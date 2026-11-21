@@ -25,14 +25,45 @@ block end (`nif_header::NodeTail`, via `NifFile::object_links`). Vanilla
 `orphan_own_transform` went 611 shapes / 159 meshes -> 3 shapes / 1 mesh
 (`effects\dragoncrash\fxdragoncrashfurrow01.nif`: three `NewRoot` nodes that
 nothing references, a genuinely detached subtree). `bounds.switch_nodes` lists
-each switch / LOD node: `block`, `name`, `type`, `children`, `active_index`
-(the engine shows only that child; BOUNDS / VBO / INTERSECT include ALL
-children), `switch_flags`, `lod_data_ref` (`NiRangeLODData`, not decoded).
-A NiNode descendant not decoded (`FxWidget`, `FxButton`, `FxRadioButton`,
-`NiRoomGroup`, `NiWall`, `NiRoom`, `CsNiNode`; none in vanilla) is reported in
-`bounds.skipped` as "unsupported node type T". Textures order is unchanged
-(it follows block order, not the node walk). Boxes of 12 vanilla meshes change
-(shapes under a switch node now get the node chain).
+each switch / LOD node (keys in the schema below; decision 9). A NiNode
+descendant not decoded (`FxWidget`, `FxButton`, `FxRadioButton`, `NiRoomGroup`,
+`NiWall`, `NiRoom`, `CsNiNode`; none in vanilla) is reported in `bounds.skipped`
+as "unsupported node type T". Boxes of 12 vanilla meshes change (shapes under a
+switch node now get the node chain).
+
+Batch F review (Opus, 2026-11-20):
+1. **A tail that does not end exactly no longer costs the node its links.**
+   The first draft returned an error for the whole `ObjectLinks`, which
+   `NifFile` turns into `None` -- so a node with one stray byte silently lost
+   its extra-data list, controller and COLLISION ref too (before 1.5.0 only
+   `BSValueNode` was checked; every node type now is). Now only the tail is
+   dropped, `ObjectLinks::node_tail_error` says why, and BOUNDS reports
+   `node_tail_not_decoded: <why>` in `skipped`; the children are still placed.
+   (The draft's own `nif-header` unit test failed on exactly this.)
+2. `BSDistantObjectInstancedNode` (Fallout 76 only) was accepted with its
+   tail unread; it is now refused as `node_tail_not_decoded` (children placed).
+3. `NiRangeLODData` is decoded (`nif_header::extra_data::parse_range_lod_data`,
+   `NifFile::lod_ranges`; LOD center + `[near, far]` per level, exact end) and
+   reported as `lod_center` / `lod_ranges`. **No `NiLODNode` occurs in vanilla or
+   in the 64,777 loose meshes**: the LOD path is verified on synthetic data only.
+4. `shapes[].active_branch` and `aabb_active_branch_only` (decision 9).
+5. Measured (vanilla BSAs 22,047 meshes, loose 64,777): 0 node tails fail the
+   exact-end check AND their values are plausible (a 6-byte switch tail would
+   also end exactly as u32 flags + u16 index): every switch `Index` is below the
+   child count, switch flags are 0 / 1 / 3, culling 0 / 1, billboard mode 0-5,
+   range min <= max; one mod mesh has a multibound ref to a shader block (damaged
+   ref). Types never seen in either corpus, so their tails are synthetic-only:
+   `NiLODNode`, `BSRangeNode`, `BSDebrisNode`, `NiSortAdjustNode` and the legacy
+   types. Every formerly orphaned shape now on the node chain (489 vanilla,
+   1,252 loose) equals an independent transform walk written in the test.
+6. **Textures order unchanged, measured**: `tests/textures_dump.rs` dumped the
+   TEXTURES section of all 22,047 vanilla meshes with the base commit's code
+   (1.4.0) and with 1.5.0: byte-identical.
+7. The 18 loose orphan shapes (17 meshes) are not decode gaps: 13 shape-as-root
+   files (block 0 is the shape, no node above it), 2 shapes under detached
+   `NiBillboardNode`s (`ddlust\clutter\torchpermanentblue.nif`), 2
+   `BSLODTriShape`s no node lists (`Hunterborn\ingredients\RWSCowEye*.nif`), 1
+   emitter mesh only an `NiPSysMeshEmitter` references (`summonhollowjack2.nif`).
 
 ## Build and link
 
@@ -230,6 +261,26 @@ Decisions (deliberate, verified where stated):
    is the "first NaN run" in the file, NOT the vertex data. The other shapes of
    those meshes decode finite. The shape is skipped; presumably the game only
    shows it through its animated parent.
+9. **Switch / LOD nodes (1.5.0).** `aabb` (and VBO / INTERSECT) include EVERY
+   child of an `NiSwitchNode` / `NiLODNode`, although the engine draws one at a
+   time. Reason: in Skyrim these are flora (158 vanilla meshes, all
+   `NiSwitchNode` with two children, e.g. `plants\floracabbage01.nif`,
+   `landscape\plants\treepineforeststump02amshrm.nif`: presumably the
+   unharvested / harvested states; Index 0 in the three checked by hand), and a
+   reference's bound should hold whichever state it is in; the union is the
+   conservative box. What the CK itself uses
+   for OBND is NOT verified (no CK OBND has been compared); a consumer wanting
+   only the shown child reads `aabb_active_branch_only` and `active_branch`.
+   The shown child (`active_child`, a block index) is the switch `Index`; for an
+   `NiLODNode` it is LOD0 = the level with the smallest near extent in its
+   `NiRangeLODData` (the most detailed one, shown closest), falling back to
+   `Index` when that data is missing, of another type (`NiScreenLODData`), or
+   does not have one level per child. Nested switches compose: a shape is on the
+   active branch only if every switch above it selects it. Measured: the two
+   boxes differ in 71 of the 158 vanilla switch meshes. Shapes no switch is
+   above are always `active_branch: true`. Skipped reasons added:
+   `node_tail_not_decoded: ...` (node block) and `lod_data_not_decoded: ...`
+   (the `NiRangeLODData` block).
 
 ### `textures`
 
@@ -879,6 +930,22 @@ on skinned shapes left in bind space (`BIND_SKIN` or `NO_TRANSFORM`).
    extra-data refs, a furniture count, a 100k-ref list shape, 100k hull vertices,
    100k constraints, a self-referencing list shape); a counting global allocator
    asserts no single allocation over 64 MiB.
+2b. Batch F (1.5.0): `tests/batch_f.rs` -- every handled node type parents its
+   shape through the node chain; stray / truncated tails and the Fallout 76
+   instanced node reported (not silent) with the children still placed; LOD0
+   picked from `NiRangeLODData` (a case where neither child 0 nor `Index` is
+   LOD0) and the fallback when the data is damaged; nested switch active
+   branches; the node-family lists derived from nif.xml; the fuzz fixture
+   (`common::node_tail_mesh`, every decoded tail + an `NiRangeLODData`, in
+   `tests/fuzz.rs`) decodes clean. `nif-header` unit tests: tail errors keep
+   the refs, `parse_range_lod_data` exact end / truncation / count bomb. The
+   README key check includes the switch-node mesh. Ignored:
+   `corpus_sweep_nodes` (orphans before / after with a classification, tail
+   plausibility, an independent transform walk of every moved shape),
+   `batch_f_examples_match_an_independent_walk` (the two README examples +
+   floracabbage01 against that walk and `nif_vbo` positions),
+   `furrow_orphans_are_in_a_detached_subtree`, and `tests/textures_dump.rs`.
+
 3. `nif-header` unit tests for each decoder (extra data, rigid body, compressed
    mesh materials, packed strips, constraints, hull / tessellators) and
    `occluder-solver/tests/collision_parity.rs` (its `Scene` world transforms equal
