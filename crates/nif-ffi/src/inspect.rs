@@ -353,11 +353,46 @@ pub(crate) struct Walk<'a> {
     pub(crate) world_root: Vec<Option<Xf>>,
     /// Shapes reached, in visit order, with their inherited Hidden state.
     shapes: Vec<(usize, bool)>,
+    /// Per block: reached through a non-active child of a switch / LOD node
+    /// (see [`active_child`]). Every child is still placed and included.
+    pub(crate) inactive: Vec<bool>,
     depth_exceeded: bool,
 }
 
+/// The position in `children` of the child a switch / LOD node shows: an
+/// `NiSwitchNode`'s `Index`; for an `NiLODNode`, LOD0 = the level with the
+/// smallest near extent in its `NiRangeLODData` (falling back to `Index` when
+/// the data is absent, not range data, or does not have one level per child).
+/// `None` for every other node, or a tail that did not decode.
+pub(crate) fn active_child(nif: &NifFile, idx: usize, n_children: usize) -> Option<usize> {
+    let t = nif.object_links.get(idx)?.as_ref()?.node_tail?;
+    let index = t.switch_index? as usize;
+    if t.lod_data_ref.is_some()
+        && let Some(Ok(d)) = nif.lod_ranges(idx)
+        && d.ranges.len() == n_children
+        && let Some((pos, _)) = d
+            .ranges
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r[0].is_finite())
+            .min_by(|a, b| a.1[0].total_cmp(&b.1[0]))
+    {
+        return Some(pos);
+    }
+    Some(index)
+}
+
 impl Walk<'_> {
-    fn visit(&mut self, idx: usize, parent: Xf, parent_root: Xf, hidden: bool, depth: usize) {
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        &mut self,
+        idx: usize,
+        parent: Xf,
+        parent_root: Xf,
+        hidden: bool,
+        inactive: bool,
+        depth: usize,
+    ) {
         if depth > MAX_DEPTH {
             self.depth_exceeded = true;
             return;
@@ -377,10 +412,13 @@ impl Walk<'_> {
                 };
                 self.world[idx] = Some(world);
                 self.world_root[idx] = Some(world_root);
+                self.inactive[idx] = inactive;
                 let h = hidden || is_hidden_flag(n.flags);
-                for &c in &n.children {
+                let active = active_child(self.nif, idx, n.children.len());
+                for (pos, &c) in n.children.iter().enumerate() {
                     if let Ok(c) = usize::try_from(c) {
-                        self.visit(c, world, world_root, h, depth + 1);
+                        let off = active.is_some_and(|a| a != pos);
+                        self.visit(c, world, world_root, h, inactive || off, depth + 1);
                     }
                 }
             }
@@ -388,6 +426,7 @@ impl Walk<'_> {
                 let local = Xf::from_parts(s.rotation, s.translation, s.scale);
                 self.world[idx] = Some(parent.compose(&local));
                 self.world_root[idx] = Some(parent_root.compose(&local));
+                self.inactive[idx] = inactive;
                 self.shapes.push((idx, hidden || is_hidden_flag(s.flags)));
             }
             _ => {}
@@ -623,10 +662,11 @@ pub(crate) fn prepare_walk(nif: &NifFile) -> (Walk<'_>, Vec<(usize, bool, bool)>
         world: vec![None; n],
         world_root: vec![None; n],
         shapes: Vec::new(),
+        inactive: vec![false; n],
         depth_exceeded: false,
     };
     if let Some(r) = root {
-        walk.visit(r, IDENT, IDENT, false, 0);
+        walk.visit(r, IDENT, IDENT, false, false, 0);
     }
     // Shapes the walk never reached (under a node type the parser does not
     // expose, or with no root at all): placed by their own transform only.
@@ -661,6 +701,49 @@ pub const UNSUPPORTED_SHAPE_TYPES: &[&str] = &[
     "BSSegmentedTriShape",
 ];
 
+/// Block types that derive from NiNode in nif.xml and that nif-header does NOT
+/// decode as nodes (they arrive as `NifBlock::Other`): a shape under one of
+/// these is an orphan. None occurs in vanilla Skyrim; reported, never silent.
+pub const UNSUPPORTED_NODE_TYPES: &[&str] = &[
+    "FxWidget",
+    "FxButton",
+    "FxRadioButton",
+    "NiRoomGroup",
+    "NiWall",
+    "NiRoom",
+    "CsNiNode",
+];
+
+/// Block types decoded as nodes (the complement of the above within the nif.xml
+/// NiNode family); the corpus test asserts every NiNode descendant is in
+/// exactly one list.
+pub const HANDLED_NODE_TYPES: &[&str] = &[
+    "NiNode",
+    "BSFadeNode",
+    "NiBillboardNode",
+    "BSLeafAnimNode",
+    "BSTreeNode",
+    "BSMultiBoundNode",
+    "BSOrderedNode",
+    "BSValueNode",
+    "BSBlastNode",
+    "BSDamageStage",
+    "BSDebrisNode",
+    "BSMasterParticleSystem",
+    "NiSwitchNode",
+    "NiLODNode",
+    "NiSortAdjustNode",
+    "NiBone",
+    "NiCollisionSwitch",
+    "AvoidNode",
+    "RootCollisionNode",
+    "NiBSAnimationNode",
+    "NiBSParticleNode",
+    "BSRangeNode",
+    "BSDistantObjectInstancedNode",
+    "JPSJigsawNode",
+];
+
 /// Block types the library decodes as shapes (the complement of the above
 /// within the nif.xml geometry family); the corpus test asserts that every
 /// geometry type seen is in exactly one list.
@@ -679,6 +762,7 @@ pub const HANDLED_SHAPE_TYPES: &[&str] = &[
 fn bounds_section(nif: &NifFile, extras: &NifExtras) -> Value {
     let (walk, placed, physics_rig) = prepare_walk(nif);
     let (mut all, mut visible, mut with_root) = (Aabb::empty(), Aabb::empty(), Aabb::empty());
+    let mut active_only = Aabb::empty();
     let mut shapes = Vec::new();
     let mut skipped = Vec::new();
     for &(block, hidden, orphan) in &placed {
@@ -732,11 +816,16 @@ fn bounds_section(nif: &NifFile, extras: &NifExtras) -> Value {
         if !hidden {
             visible.merge(&bb);
         }
+        let active_branch = !walk.inactive[block];
+        if active_branch {
+            active_only.merge(&bb);
+        }
         shapes.push(json!({
             "block": block,
             "name": s.name,
             "type": s.block_type,
             "hidden": hidden,
+            "active_branch": active_branch,
             "skinned": si.is_some(),
             "placement": placement,
             "vertex_count": s.verts.len(),
@@ -755,13 +844,104 @@ fn bounds_section(nif: &NifFile, extras: &NifExtras) -> Value {
             }));
         }
     }
+    // Same guard for nodes: an undecoded NiNode descendant parents shapes the
+    // walk cannot reach.
+    for (i, b) in nif.blocks.iter().enumerate() {
+        if let NifBlock::Other { block_type, .. } = b
+            && UNSUPPORTED_NODE_TYPES.contains(&block_type.as_str())
+        {
+            skipped.push(json!({
+                "block": i, "name": "", "type": block_type,
+                "reason": format!("unsupported node type {block_type}"),
+            }));
+        }
+    }
+    // A node whose type-specific tail did not decode to exactly its block end:
+    // its children are still placed (the NiNode body is read separately), but
+    // its switch index / LOD data are unknown, so say so.
+    for (i, b) in nif.blocks.iter().enumerate() {
+        let NifBlock::Node(n) = b else { continue };
+        if let Some(e) = nif
+            .object_links
+            .get(i)
+            .and_then(|l| l.as_ref())
+            .and_then(|l| l.node_tail_error.as_deref())
+        {
+            skipped.push(json!({
+                "block": i, "name": n.name, "type": n.block_type,
+                "reason": format!("node_tail_not_decoded: {e}"),
+            }));
+        }
+    }
+    // Switch / LOD nodes: BOUNDS includes ALL children; the child the node
+    // shows (`active_child`: switch Index, or LOD0 for an NiLODNode) and the LOD
+    // ranges are reported, and `aabb_active_branch_only` boxes only the shown one.
+    let mut switch_nodes = Vec::new();
+    for (i, b) in nif.blocks.iter().enumerate() {
+        let NifBlock::Node(n) = b else { continue };
+        let Some(t) = nif
+            .object_links
+            .get(i)
+            .and_then(|l| l.as_ref())
+            .and_then(|l| l.node_tail)
+        else {
+            continue;
+        };
+        if t.switch_index.is_some() {
+            let (lod_center, lod_ranges, lod_data_type) = match t.lod_data_ref {
+                None => (Value::Null, Value::Null, Value::Null),
+                Some(r) => {
+                    let ty = usize::try_from(r)
+                        .ok()
+                        .and_then(|r| nif.block_type_name(r))
+                        .map_or(Value::Null, |s| json!(s));
+                    match nif.lod_ranges(i) {
+                        Some(Ok(d)) => (
+                            jvec3(d.center),
+                            Value::Array(
+                                d.ranges
+                                    .iter()
+                                    .map(|r| json!([jf(r[0]), jf(r[1])]))
+                                    .collect(),
+                            ),
+                            ty,
+                        ),
+                        Some(Err(e)) => {
+                            skipped.push(json!({
+                                "block": r, "name": "", "type": "NiRangeLODData",
+                                "reason": format!("lod_data_not_decoded: {e}"),
+                            }));
+                            (Value::Null, Value::Null, ty)
+                        }
+                        None => (Value::Null, Value::Null, ty),
+                    }
+                }
+            };
+            let active = active_child(nif, i, n.children.len());
+            switch_nodes.push(json!({
+                "block": i,
+                "name": n.name,
+                "type": n.block_type,
+                "children": n.children,
+                "active_index": t.switch_index,
+                "active_child": active.and_then(|p| n.children.get(p)),
+                "switch_flags": t.switch_flags,
+                "lod_data_ref": t.lod_data_ref,
+                "lod_data_type": lod_data_type,
+                "lod_center": lod_center,
+                "lod_ranges": lod_ranges,
+            }));
+        }
+    }
     if walk.depth_exceeded {
         skipped.push(json!({ "block": null, "name": "", "type": "", "reason": "scene_graph_depth_exceeded" }));
     }
     json!({
+        "switch_nodes": switch_nodes,
         "aabb": all.to_json(),
         "aabb_visible_only": visible.to_json(),
         "aabb_root_transform_applied": with_root.to_json(),
+        "aabb_active_branch_only": active_only.to_json(),
         "shapes": shapes,
         "skipped": skipped,
     })

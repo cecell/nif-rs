@@ -57,7 +57,7 @@ extern "C" {
 #endif
 
 /* Must equal the string nif_version() returns (a Rust test checks this). */
-#define NIF_API_VERSION "nif-ffi 1.4.0"
+#define NIF_API_VERSION "nif-ffi 1.5.0"
 
 /* ---- return codes ------------------------------------------------------- */
 #define NIF_OK                      0 /* success                                   */

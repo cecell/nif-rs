@@ -705,6 +705,8 @@ fn schema_outputs() -> Vec<Value> {
         inspect(&extra::extra_collision_mesh(100), ALL).unwrap(),
         inspect(&le_collision_mesh(), ALL).unwrap(),
         inspect(&extra::more_extra_mesh(100), ALL).unwrap(),
+        // 1.5.0: switch / LOD nodes, so the `switch_nodes` keys are checked.
+        inspect(&node_tail_mesh(100), ALL).unwrap(),
     ]
 }
 

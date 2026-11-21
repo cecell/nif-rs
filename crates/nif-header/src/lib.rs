@@ -56,7 +56,7 @@ pub use compat::{
     SSE_ONLY_BLOCK_TYPES, check_compat, format_version,
 };
 pub use error::{NifError, Result};
-pub use extra_data::ObjectLinks;
+pub use extra_data::{NodeTail, ObjectLinks, RangeLodData};
 pub use parser::{decode_nif_string, encode_nif_string};
 
 use parser::{
