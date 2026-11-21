@@ -435,6 +435,14 @@ struct Tally {
     skipped_reasons: BTreeMap<String, usize>,
     /// Meshes whose `aabb_active_branch_only` differs from `aabb`.
     active_differs: usize,
+    /// Node tails that end exactly but hold implausible values.
+    implausible: Vec<String>,
+    /// Distinct tail values per type (to see what the corpus really holds).
+    tail_values: BTreeMap<String, usize>,
+    /// Formerly-orphan shapes now on the node chain, checked against
+    /// `manual_world_points`: (checked, mismatches).
+    walk_checked: usize,
+    walk_mismatch: Vec<String>,
 }
 
 /// Why a shape is an orphan: walk its node parents up to the top. A top that
@@ -515,6 +523,62 @@ fn sweep_one(name: &str, bytes: &[u8], t: &mut Tally) {
                                 .push(format!("{name} #{i} {}: {e}", n.block_type));
                         }
                     }
+                }
+                // Exact end is necessary, not sufficient: a 6-byte switch tail
+                // also ends right as (u32 flags, u16 index). The VALUES must be
+                // plausible too.
+                if let Some(tl) = nif
+                    .object_links
+                    .get(i)
+                    .and_then(|l| l.as_ref())
+                    .and_then(|l| l.node_tail)
+                {
+                    let mut bad = Vec::new();
+                    if let Some(ix) = tl.switch_index
+                        && ix as usize >= n.children.len()
+                    {
+                        bad.push(format!(
+                            "switch index {ix} >= {} children",
+                            n.children.len()
+                        ));
+                    }
+                    if tl.switch_flags.is_some_and(|f| f > 3) {
+                        bad.push(format!("switch flags {:?}", tl.switch_flags));
+                    }
+                    if let Some(r) = tl.multi_bound_ref
+                        && r != -1
+                        && nif.block_type_name(r as usize) != Some("BSMultiBound")
+                    {
+                        bad.push(format!(
+                            "multibound ref {r} -> {:?}",
+                            nif.block_type_name(r as usize)
+                        ));
+                    }
+                    if tl.culling_mode.is_some_and(|c| c > 3) {
+                        bad.push(format!("culling {:?}", tl.culling_mode));
+                    }
+                    if tl.billboard_mode.is_some_and(|m| m > 10) {
+                        bad.push(format!("billboard mode {:?}", tl.billboard_mode));
+                    }
+                    if let Some([lo, hi, _]) = tl.range
+                        && lo > hi
+                    {
+                        bad.push(format!("range {:?}", tl.range));
+                    }
+                    if !bad.is_empty() {
+                        t.implausible
+                            .push(format!("{name} #{i} {}: {bad:?}", n.block_type));
+                    }
+                    *t.tail_values
+                        .entry(format!(
+                            "{} flags {:?} billboard {:?} culling {:?} range {:?}",
+                            n.block_type,
+                            tl.switch_flags,
+                            tl.billboard_mode,
+                            tl.culling_mode,
+                            tl.range
+                        ))
+                        .or_default() += 1;
                 }
                 if n.block_type == "NiLODNode" {
                     t.lod_nodes += 1;
@@ -609,6 +673,23 @@ fn sweep_one(name: &str, bytes: &[u8], t: &mut Tally) {
                 && !orphan_now
             {
                 moved = true;
+                // The new box must equal a transform walk written here.
+                if let Some(pts) = manual_world_points(&nif, bi) {
+                    t.walk_checked += 1;
+                    let ok = (0..3).all(|k| {
+                        let mn = pts.iter().map(|q| q[k]).fold(f64::INFINITY, f64::min);
+                        let mx = pts.iter().map(|q| q[k]).fold(f64::NEG_INFINITY, f64::max);
+                        let tol = 1e-4 * (1.0 + mn.abs().max(mx.abs()));
+                        (s["aabb"]["min"][k].as_f64().unwrap() - mn).abs() <= tol
+                            && (s["aabb"]["max"][k].as_f64().unwrap() - mx).abs() <= tol
+                    });
+                    if !ok {
+                        t.walk_mismatch.push(format!("{name} #{bi}"));
+                    }
+                } else {
+                    t.walk_mismatch
+                        .push(format!("{name} #{bi} (no root chain)"));
+                }
                 let mut a = [f64::INFINITY; 3];
                 let mut z = [f64::NEG_INFINITY; 3];
                 for &p in &sh.verts {
@@ -697,6 +778,20 @@ fn report(label: &str, t: &Tally) {
         eprintln!("  lod {e}");
     }
     eprintln!("skipped reasons: {:?}", t.skipped_reasons);
+    eprintln!(
+        "implausible node tails: {} {:?}",
+        t.implausible.len(),
+        &t.implausible[..t.implausible.len().min(10)]
+    );
+    for (k, n) in &t.tail_values {
+        eprintln!("  tail {k}: {n}");
+    }
+    eprintln!(
+        "formerly-orphan shapes checked against an independent walk: {}, mismatches {} {:?}",
+        t.walk_checked,
+        t.walk_mismatch.len(),
+        &t.walk_mismatch[..t.walk_mismatch.len().min(10)]
+    );
     eprintln!("node types: {:?}", t.node_types);
     eprintln!(
         "unsupported node blocks: {} {:?}",
@@ -759,6 +854,11 @@ fn corpus_sweep_nodes() {
         "node tails off by a byte: {:?}",
         &bsa.node_links_missing[..bsa.node_links_missing.len().min(10)]
     );
+    for tl in [&loose, &bsa] {
+        assert!(tl.implausible.is_empty(), "{:?}", &tl.implausible);
+        assert!(tl.walk_mismatch.is_empty(), "{:?}", &tl.walk_mismatch);
+    }
+    assert!(bsa.walk_checked > 0);
     assert!(
         bsa.lod_ranges_bad.is_empty(),
         "{:?}",
