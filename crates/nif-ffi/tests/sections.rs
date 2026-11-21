@@ -1000,8 +1000,18 @@ fn collision_reports_constraints_and_unknown_blocks_without_failing() {
     assert!(cons[1]["error"].is_null());
     assert_eq!(
         c["unknown_blocks"],
-        serde_json::json!([{ "block": 20, "type": "bhkSimpleShapePhantom" }])
+        serde_json::json!([{ "block": 20, "type": "bhkAabbPhantom" }])
     );
+    let ph = c["phantoms"].as_array().unwrap();
+    assert_eq!(ph.len(), 1);
+    assert_eq!(
+        (ph[0]["block"].clone(), ph[0]["shape"].clone()),
+        (24.into(), 23.into())
+    );
+    assert_eq!(ph[0]["layer"], 30);
+    assert!(ph[0]["error"].is_null(), "{}", ph[0]);
+    assert_eq!(ph[0]["transform"][12], 1.0);
+    assert_eq!(ph[0]["transform"][14], 3.0);
 
     // An object whose shape type nobody decodes keeps its type name.
     let blocks = vec![

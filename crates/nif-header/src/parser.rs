@@ -410,7 +410,9 @@ pub(crate) fn parse_block(
     // OLD/LE geometry family: NiTriShape references its geometry in a separate
     // NiTriShapeData block (unlike BSTriShape's inline geometry). Parse the shape
     // header + the data block; `resolve_tri_shape_data` stitches them together.
-    if type_name == "NiTriShape" || type_name == "NiTriStrips" {
+    // BSLODTriShape = NiTriShape + three trailing LOD sizes (nif.xml); the
+    // trailing fields are not read, so it shares the NiTriShape header parse.
+    if matches!(type_name, "NiTriShape" | "NiTriStrips" | "BSLODTriShape") {
         // Both share the NiTriBasedGeom (NiGeometry) header; they differ only in
         // the topology of their referenced data block (triangle list vs strips).
         return parse_ni_tri_shape(type_name, raw, strings).map(NifBlock::Shape);
@@ -468,7 +470,11 @@ pub(crate) fn has_net_name(t: &str) -> bool {
         || is_shape_type(t)
         || matches!(
             t,
-            "NiTriShape" | "NiTriStrips" | "NiParticleSystem" | "BSStripParticleSystem"
+            "NiTriShape"
+                | "NiTriStrips"
+                | "BSLODTriShape"
+                | "NiParticleSystem"
+                | "BSStripParticleSystem"
         )
 }
 

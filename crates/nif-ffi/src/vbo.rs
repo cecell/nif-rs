@@ -208,7 +208,7 @@ pub fn vbo(buf: &[u8], flags: u32) -> Result<Vbo, InspectError> {
     let (nif, extras) = parse_checked(buf, true)?;
     let (placed, skipped) = placed_shapes(&nif, &extras);
     let (walk, _, _) = prepare_walk(&nif);
-    let textures = textures_section(&nif, &extras);
+    let textures = textures_section(&nif, &extras, buf);
     let tex_for = |block: usize| -> Value {
         textures
             .as_array()
