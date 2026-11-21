@@ -210,7 +210,7 @@ fn inspect_parsed(
         out.insert("bounds".into(), bounds_section(nif, extras));
     }
     if what & WHAT_TEXTURES != 0 {
-        out.insert("textures".into(), textures_section(nif, extras));
+        out.insert("textures".into(), textures_section(nif, extras, buf));
     }
     if what & WHAT_STRINGS != 0 {
         out.insert("strings".into(), strings_section(nif, extras, buf));
@@ -645,6 +645,37 @@ pub(crate) fn prepare_walk(nif: &NifFile) -> (Walk<'_>, Vec<(usize, bool, bool)>
     (walk, placed, physics_rig)
 }
 
+/// Block types that derive from NiGeometry / BSTriShape in nif.xml and that
+/// nif-header does NOT decode (they arrive as `NifBlock::Other`). Handled types
+/// (NiTriShape, NiTriStrips, BSLODTriShape, BSTriShape and its variants,
+/// NiParticleSystem, BSStripParticleSystem) are not listed.
+pub const UNSUPPORTED_SHAPE_TYPES: &[&str] = &[
+    "NiParticles",
+    "NiAutoNormalParticles",
+    "NiParticleMeshes",
+    "NiMeshParticleSystem",
+    "NiRotatingParticles",
+    "NiClod",
+    "NiLines",
+    "NiScreenElements",
+    "BSSegmentedTriShape",
+];
+
+/// Block types the library decodes as shapes (the complement of the above
+/// within the nif.xml geometry family); the corpus test asserts that every
+/// geometry type seen is in exactly one list.
+pub const HANDLED_SHAPE_TYPES: &[&str] = &[
+    "NiTriShape",
+    "NiTriStrips",
+    "BSLODTriShape",
+    "BSTriShape",
+    "BSDynamicTriShape",
+    "BSMeshLODTriShape",
+    "BSSubIndexTriShape",
+    "NiParticleSystem",
+    "BSStripParticleSystem",
+];
+
 fn bounds_section(nif: &NifFile, extras: &NifExtras) -> Value {
     let (walk, placed, physics_rig) = prepare_walk(nif);
     let (mut all, mut visible, mut with_root) = (Aabb::empty(), Aabb::empty(), Aabb::empty());
@@ -712,6 +743,18 @@ fn bounds_section(nif: &NifFile, extras: &NifExtras) -> Value {
             "aabb": bb.to_json(),
         }));
     }
+    // Guard: a shape-like block the library does not decode is reported, never
+    // silent.
+    for (i, b) in nif.blocks.iter().enumerate() {
+        if let NifBlock::Other { block_type, .. } = b
+            && UNSUPPORTED_SHAPE_TYPES.contains(&block_type.as_str())
+        {
+            skipped.push(json!({
+                "block": i, "name": "", "type": block_type,
+                "reason": format!("unsupported shape type {block_type}"),
+            }));
+        }
+    }
     if walk.depth_exceeded {
         skipped.push(json!({ "block": null, "name": "", "type": "", "reason": "scene_graph_depth_exceeded" }));
     }
@@ -726,7 +769,18 @@ fn bounds_section(nif: &NifFile, extras: &NifExtras) -> Value {
 
 // ------------------------------------------------------------------ textures
 
-pub(crate) fn textures_section(nif: &NifFile, extras: &NifExtras) -> Value {
+pub(crate) fn textures_section(nif: &NifFile, extras: &NifExtras, buf: &[u8]) -> Value {
+    // The effect shader's greyscale texture has no decoded field; the byte-level
+    // walk that `nif_replace_strings` uses locates it.
+    let greyscale: Vec<(usize, String)> = nif_header::edit::locate(buf)
+        .map(|loc| {
+            loc.inline
+                .iter()
+                .filter(|s| s.field == "greyscale_texture")
+                .map(|s| (s.block, s.text.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut out = Vec::new();
     for (i, b) in nif.blocks.iter().enumerate() {
         let NifBlock::Shape(s) = b else { continue };
@@ -739,6 +793,7 @@ pub(crate) fn textures_section(nif: &NifFile, extras: &NifExtras) -> Value {
         let mut shader_name = String::new();
         let mut material_path: Value = Value::Null;
         let mut effect_src: Value = Value::Null;
+        let mut effect_grey: Value = Value::Null;
         let mut ts_block: Value = Value::Null;
         let mut slots = Vec::new();
         if let Ok(si) = usize::try_from(s.shader_ref)
@@ -759,6 +814,12 @@ pub(crate) fn textures_section(nif: &NifFile, extras: &NifExtras) -> Value {
             }
             if let Some(src) = &sh.source_texture {
                 effect_src = json!(src);
+            }
+            // Empty slot -> null, the same convention as effect_source_texture.
+            if let Some((_, g)) = greyscale.iter().find(|(b, _)| *b == si)
+                && !g.is_empty()
+            {
+                effect_grey = json!(g);
             }
             if let Ok(ti) = usize::try_from(sh.texture_set_ref)
                 && let Some(NifBlock::TextureSet(ts)) = nif.block(ti)
@@ -781,6 +842,7 @@ pub(crate) fn textures_section(nif: &NifFile, extras: &NifExtras) -> Value {
             "texture_set_block": ts_block,
             "slots": slots,
             "effect_source_texture": effect_src,
+            "effect_greyscale_texture": effect_grey,
         }));
     }
     Value::Array(out)
@@ -1225,7 +1287,19 @@ fn collision_section(nif: &NifFile) -> Value {
         .map(|c| {
             json!({ "block": c.block, "type": c.kind, "entity_a": c.entity_a,
                     "entity_b": c.entity_b, "priority": c.priority,
-                    "wrapped_type": c.wrapped_type, "error": c.error })
+                    "wrapped_type": c.wrapped_type, "threshold": c.threshold,
+                    "remove_when_broken": c.remove_when_broken,
+                    "chained_entities": c.chained_entities, "error": c.error })
+        })
+        .collect();
+    let phantoms: Vec<Value> = col
+        .phantoms
+        .iter()
+        .map(|p| {
+            json!({ "block": p.block, "type": p.kind, "shape": p.shape, "layer": p.layer,
+                    "layer_name": p.layer.map(layer_name), "filter_flags": p.filter_flags,
+                    "group": p.group, "broad_phase": p.broad_phase,
+                    "transform": p.transform.map(|m| m.to_vec()), "error": p.error })
         })
         .collect();
     let unknown: Vec<Value> = col
@@ -1240,6 +1314,7 @@ fn collision_section(nif: &NifFile) -> Value {
         "triangle_count": col.tri_count(),
         "objects": objects,
         "constraints": constraints,
+        "phantoms": phantoms,
         "unknown_blocks": unknown,
     })
 }

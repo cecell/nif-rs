@@ -944,11 +944,12 @@ fn flat_hull_tris(verts: &[[f32; 3]], p: &[Vec3], origin: Vec3, n: Vec3) -> Vec<
 /// `rockpilem01tundra.nif`, 38 verts / 58 planes) the stored planes sit up to
 /// 0.23 m off the stored vertices, so hull faces cannot be recovered from
 /// them; the vertices are what the engine runs GJK on, so they are the truth.
-/// Incremental hull; coplanar input goes to [`flat_hull_tris`], collinear /
-/// coincident / < 4 points gives an empty result.
+/// Incremental hull; coplanar input (3 non-collinear points included) goes to
+/// [`flat_hull_tris`], collinear / coincident points give an empty result
+/// (the caller's convex-radius shell, see [`degenerate_hull_shape`]).
 fn convex_hull_tris(verts: &[[f32; 3]]) -> Vec<Tri> {
     let p: Vec<Vec3> = verts.iter().map(|&v| Vec3::from(v)).collect();
-    if p.len() < 4 || p.iter().any(|v| !v.is_finite()) {
+    if p.is_empty() || p.iter().any(|v| !v.is_finite()) {
         return Vec::new();
     }
     let scale = p
@@ -1034,6 +1035,99 @@ fn convex_hull_tris(verts: &[[f32; 3]]) -> Vec<Tri> {
         .iter()
         .map(|f| [verts[f[0]], verts[f[1]], verts[f[2]]])
         .collect()
+}
+
+/// A vertex set [`convex_hull_tris`] rejects (collinear / coincident within its
+/// tolerance) as the shape Havok would collide with: the segment between the
+/// two extreme points (or the single point) inflated by `radius`. `None` when
+/// the set is empty / non-finite or the radius is not a positive finite number.
+fn degenerate_hull_shape(verts: &[[f32; 3]], radius: f32) -> Option<(Vec<Tri>, &'static str)> {
+    if verts.is_empty()
+        || !(radius.is_finite() && radius > 0.0)
+        || verts.iter().flatten().any(|c| !c.is_finite())
+    {
+        return None;
+    }
+    let p: Vec<Vec3> = verts.iter().map(|&v| Vec3::from(v)).collect();
+    let far = |from: Vec3| {
+        p.iter()
+            .copied()
+            .max_by(|a, b| (*a - from).length().total_cmp(&(*b - from).length()))
+            .unwrap_or(from)
+    };
+    let a = far(p[0]);
+    let b = far(a);
+    let what = if (b - a).length() <= 1e-6 {
+        "coincident points"
+    } else {
+        "collinear points"
+    };
+    Some((capsule_tris(a, radius, b, radius), what))
+}
+
+/// `bhkPlaneShape`: the plane `n . x + c = 0` (Havok's hkpPlaneShape stores
+/// `w = -n . centre`; measured on the one vanilla plane, whose constant is
+/// exactly `-n . centre`) clipped to its AABB (`center` +-
+/// `half`, metres), fan-triangulated and emitted with both windings (a plane
+/// has no thickness). Empty when the plane misses the box or the input is
+/// degenerate / non-finite.
+fn plane_quad_tris(n: [f32; 3], c: f32, half: [f32; 3], center: [f32; 3]) -> Vec<Tri> {
+    let n = Vec3::from(n);
+    let (half, center) = (Vec3::from(half), Vec3::from(center));
+    if !(n.is_finite() && half.is_finite() && center.is_finite() && c.is_finite())
+        || n.length_squared() < 1e-12
+        || half.min_element() < 0.0
+    {
+        return Vec::new();
+    }
+    let len = n.length();
+    // n . x + c = 0  <=>  n_hat . x = -c / |n|.
+    let (n, c) = (n / len, -c / len);
+    // Start from a quad on the plane, around the box centre's projection, large
+    // enough to cover the box, then clip it to the six box faces.
+    let o = center - n * (n.dot(center) - c);
+    let helper = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    let u = n.cross(helper).normalize();
+    let v = n.cross(u);
+    let big = half.length() * 2.0 + 1e-3;
+    let mut poly: Vec<Vec3> = vec![
+        o + (-u - v) * big,
+        o + (u - v) * big,
+        o + (u + v) * big,
+        o + (-u + v) * big,
+    ];
+    for axis in 0..3 {
+        for sign in [-1.0f32, 1.0] {
+            // Keep points with sign * (p - center)[axis] <= half[axis].
+            let d = |p: Vec3| sign * (p[axis] - center[axis]) - half[axis];
+            let mut out: Vec<Vec3> = Vec::new();
+            for i in 0..poly.len() {
+                let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                let (da, db) = (d(a), d(b));
+                if da <= 0.0 {
+                    out.push(a);
+                }
+                if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+                    out.push(a + (b - a) * (da / (da - db)));
+                }
+            }
+            poly = out;
+            if poly.len() < 3 {
+                return Vec::new();
+            }
+        }
+    }
+    let mut tris = Vec::new();
+    for k in 1..poly.len() - 1 {
+        let t = [
+            poly[0].to_array(),
+            poly[k].to_array(),
+            poly[k + 1].to_array(),
+        ];
+        tris.push(t);
+        tris.push([t[0], t[2], t[1]]);
+    }
+    tris
 }
 
 /// 12 triangles of a box with half-extents `h` (metres).
@@ -1227,8 +1321,48 @@ pub struct ConstraintInfo {
     pub entity_b: Option<i32>,
     /// `ConstraintPriority` word.
     pub priority: Option<u32>,
-    /// For a `bhkMalleableConstraint`: the wrapped `hkConstraintType`.
+    /// For a `bhkMalleableConstraint` / `bhkBreakableConstraint`: the wrapped
+    /// `hkConstraintType`.
     pub wrapped_type: Option<u32>,
+    /// `bhkBreakableConstraint`: the breaking threshold (larger = harder to
+    /// break). Read after the wrapped constraint's data, whose size follows
+    /// from `wrapped_type` (nif.xml); the block must end exactly after it.
+    pub threshold: Option<f32>,
+    /// `bhkBreakableConstraint`: Remove When Broken.
+    pub remove_when_broken: Option<bool>,
+    /// `bhkBallSocketConstraintChain`: the chained entities (rigid-body block
+    /// refs) in chain order; `entity_a` / `entity_b` / `priority` come from
+    /// the chain's trailing `bhkConstraintCInfo`.
+    pub chained_entities: Option<Vec<i32>>,
+    /// Decode failure, if any.
+    pub error: Option<String>,
+}
+
+/// A `bhkSimpleShapePhantom` block: a non-physical shape (trigger / overlap
+/// volume, e.g. a skeleton's character-controller phantom). Decoded for its
+/// fields only; its shape is NOT turned into collision triangles (a phantom is
+/// not solid, and `occluder-solver` consumes the triangles).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhantomInfo {
+    /// Block index.
+    pub block: usize,
+    /// Block type string.
+    pub kind: String,
+    /// `Shape` block ref.
+    pub shape: Option<i32>,
+    /// Havok filter: Skyrim collision layer.
+    pub layer: Option<u8>,
+    /// Havok filter: flags byte.
+    pub filter_flags: Option<u8>,
+    /// Havok filter: group.
+    pub group: Option<u16>,
+    /// `bhkWorldObjectCInfo` Broad Phase Type (2 = phantom).
+    pub broad_phase: Option<u8>,
+    /// The `Matrix44` Transform, 16 floats in file order. Havok stores it as
+    /// four columns: floats 0..3, 4..7, 8..11 are the rotation columns and
+    /// 12..14 the translation (Havok units, metres; float 15 is padding, 0 in
+    /// vanilla).
+    pub transform: Option<[f32; 16]>,
     /// Decode failure, if any.
     pub error: Option<String>,
 }
@@ -1238,8 +1372,11 @@ pub struct ConstraintInfo {
 pub struct Collision {
     /// Collision objects in block order.
     pub objects: Vec<CollisionObject>,
-    /// Every `bhk*Constraint` block, in block order.
+    /// Every `bhk*Constraint` block (and `bhkBallSocketConstraintChain`), in
+    /// block order.
     pub constraints: Vec<ConstraintInfo>,
+    /// Every `bhkSimpleShapePhantom` block, in block order.
+    pub phantoms: Vec<PhantomInfo>,
     /// `bhk*` / `hk*` blocks whose type this module does not know, in block
     /// order (reported, never fatal).
     pub unknown_blocks: Vec<(usize, String)>,
@@ -1482,7 +1619,7 @@ impl ShapeCtx<'_> {
             "bhkConvexVerticesShape" => {
                 let material = r.u32()?;
                 node.material = Some(material);
-                let _radius = r.f32()?;
+                let radius = r.f32()?;
                 r.skip(24)?;
                 let nv = r.u32()?;
                 if nv as usize > MAX_HULL_VERTS {
@@ -1497,10 +1634,49 @@ impl ShapeCtx<'_> {
                 }
                 // The stored face planes follow; deliberately unused (see
                 // `convex_hull_tris`).
-                let tris = convex_hull_tris(&verts);
+                let mut tris = convex_hull_tris(&verts);
+                if tris.is_empty() {
+                    // Degenerate input. MEASURED (daedricmace.nif, 1stperson
+                    // daedricmace / waraxe): the 8 vertices are a needle, 0.49 m
+                    // long and ~2e-6 m thick, below the hull's tolerance. Havok
+                    // still collides with it as a segment inflated by the
+                    // convex radius, so that is what is emitted; a set with no
+                    // usable radius or non-finite points stays empty, with the
+                    // reason reported (never silent).
+                    match degenerate_hull_shape(&verts, radius) {
+                        Some((tt, what)) => {
+                            tris = tt;
+                            node.note = Some(format!(
+                                "degenerate hull ({nv} verts, {what}): emitted as the convex radius shell"
+                            ));
+                        }
+                        None => self.unsupported.push(format!(
+                            "#{block} {ty}: {nv} verts gave no hull (degenerate: non-finite, empty or no convex radius)"
+                        )),
+                    }
+                }
+                node.tri_count = self.emit_metres(xf, &tris, Some(material), &[]);
+            }
+            "bhkPlaneShape" => {
+                // nif.xml: material, unused 12, normal, constant, AABB half
+                // extents (Vector4), AABB centre (Vector4). Reported as the
+                // plane clipped to its AABB (a bounded quad, two-sided).
+                let material = r.u32()?;
+                node.material = Some(material);
+                r.skip(12)?;
+                let n = r.v3()?;
+                let c = r.f32()?;
+                let half = r.v4()?;
+                let center = r.v4()?;
+                let tris = plane_quad_tris(
+                    n,
+                    c,
+                    [half[0], half[1], half[2]],
+                    [center[0], center[1], center[2]],
+                );
                 if tris.is_empty() {
                     self.unsupported.push(format!(
-                        "#{block} {ty}: {nv} verts gave no hull (degenerate)"
+                        "#{block} {ty}: plane does not intersect its AABB (or is degenerate)"
                     ));
                 }
                 node.tri_count = self.emit_metres(xf, &tris, Some(material), &[]);
@@ -1669,7 +1845,9 @@ const COLLISION_OBJECT_TYPES: [&str; 3] = [
     "bhkBlendCollisionObject",
 ];
 
-const CONSTRAINT_TYPES: [&str; 7] = [
+const CONSTRAINT_TYPES: [&str; 9] = [
+    "bhkBallSocketConstraintChain",
+    "bhkBreakableConstraint",
     "bhkRagdollConstraint",
     "bhkHingeConstraint",
     "bhkLimitedHingeConstraint",
@@ -1682,7 +1860,9 @@ const CONSTRAINT_TYPES: [&str; 7] = [
 /// Havok block types this module knows (decoded, or recognised and skipped):
 /// anything else starting with `bhk` / `hk` lands in
 /// [`Collision::unknown_blocks`].
-const KNOWN_TYPES: [&str; 27] = [
+const KNOWN_TYPES: [&str; 29] = [
+    "bhkPlaneShape",
+    "bhkSimpleShapePhantom",
     // Not collision at all (a time controller): recognised so it is not
     // reported as an unknown Havok block (2,146 in the loose meshes).
     "bhkBlendController",
@@ -1722,19 +1902,55 @@ fn decode_constraint(block: usize, ty: &str, raw: &[u8]) -> ConstraintInfo {
         entity_b: None,
         priority: None,
         wrapped_type: None,
+        threshold: None,
+        remove_when_broken: None,
+        chained_entities: None,
         error: None,
     };
     let mut r = Rd::new(block, ty, raw);
     let res = (|| -> Result<()> {
+        if ty == "bhkBallSocketConstraintChain" {
+            // nif.xml: inherits bhkSerializable (no leading CInfo). Num Pivots
+            // (2 per link), the pivot pairs (bhkBallAndSocketConstraintCInfo,
+            // 32 bytes), tau, damping, CFM, max error distance, then
+            // bhkConstraintChainCInfo: chained entities + bhkConstraintCInfo.
+            let pivots = r.u32()?;
+            r.skip_items(pivots / 2, 32)?;
+            r.skip(16)?;
+            let n = r.u32()?;
+            if n as usize > r.remaining() / 4 {
+                return r.malformed(format!("{n} chained entities do not fit"));
+            }
+            info.chained_entities = Some((0..n).map(|_| r.i32()).collect::<Result<_>>()?);
+            let _n = r.u32()?;
+            info.entity_a = Some(r.i32()?);
+            info.entity_b = Some(r.i32()?);
+            info.priority = Some(r.u32()?);
+            return end_exactly(&r);
+        }
         // bhkConstraint's bhkConstraintCInfo: num entities, entity A, entity
         // B, priority (every constraint, the malleable wrapper included).
         let _n = r.u32()?;
         info.entity_a = Some(r.i32()?);
         info.entity_b = Some(r.i32()?);
         info.priority = Some(r.u32()?);
-        if ty == "bhkMalleableConstraint" {
-            // bhkMalleableConstraintCInfo starts with the wrapped type.
-            info.wrapped_type = Some(r.u32()?);
+        if ty == "bhkMalleableConstraint" || ty == "bhkBreakableConstraint" {
+            // bhkMalleableConstraintCInfo / bhkWrappedConstraintData (the
+            // breakable wrapper's first field) start with the wrapped type.
+            let wrapped = r.u32()?;
+            info.wrapped_type = Some(wrapped);
+            if ty == "bhkBreakableConstraint" {
+                // ... then the wrapped CInfo and data, Threshold, Remove When
+                // Broken. Measured on vanilla (critterbeehive.nif, 77 bytes,
+                // stiff spring; trapmace01.nif, 73 bytes, ball and socket).
+                r.skip(16)?;
+                skip_wrapped_data(&mut r, wrapped, 0)?;
+                let threshold = r.f32()?;
+                let remove = r.u8()?;
+                end_exactly(&r)?;
+                info.threshold = Some(threshold);
+                info.remove_when_broken = Some(remove != 0);
+            }
         }
         Ok(())
     })();
@@ -1742,6 +1958,83 @@ fn decode_constraint(block: usize, ty: &str, raw: &[u8]) -> ConstraintInfo {
         info.error = Some(e.to_string());
     }
     info
+}
+
+fn end_exactly(r: &Rd<'_>) -> Result<()> {
+    match r.remaining() {
+        0 => Ok(()),
+        n => r.malformed(format!("{n} trailing bytes after the decoded layout")),
+    }
+}
+
+/// Skip the type-specific CInfo of a wrapped constraint (nif.xml
+/// `bhkWrappedConstraintData` / `bhkMalleableConstraintCInfo`, Skyrim layouts:
+/// bsver > 16, version 20.2.0.7). `depth` bounds malleable-in-malleable.
+fn skip_wrapped_data(r: &mut Rd<'_>, ty: u32, depth: u32) -> Result<()> {
+    // bhkConstraintMotorCInfo: a type byte, then position 25 / velocity 18 /
+    // spring damper 17 bytes.
+    let motor = |r: &mut Rd<'_>| -> Result<()> {
+        match r.u8()? {
+            0 => Ok(()),
+            1 => r.skip(25),
+            2 => r.skip(18),
+            3 => r.skip(17),
+            m => r.malformed(format!("unknown constraint motor type {m}")),
+        }
+    };
+    match ty {
+        0 => r.skip(32),                                  // ball and socket: 2 pivots
+        1 => r.skip(128),                                 // hinge: 8 Vector4
+        2 | 6 => r.skip(128 + 12).and_then(|_| motor(r)), // limited hinge / prismatic
+        7 => r.skip(128 + 24).and_then(|_| motor(r)),     // ragdoll
+        8 => r.skip(36),                                  // stiff spring
+        13 if depth == 0 => {
+            // malleable: type, CInfo, data, strength
+            let inner = r.u32()?;
+            r.skip(16)?;
+            skip_wrapped_data(r, inner, depth + 1)?;
+            r.skip(4)
+        }
+        t => r.malformed(format!("unknown wrapped constraint type {t}")),
+    }
+}
+
+/// Decode a `bhkSimpleShapePhantom` (nif.xml: bhkWorldObject's Shape ref,
+/// HavokFilter, bhkWorldObjectCInfo (20 bytes), then 8 unused bytes and a
+/// Matrix44; 100 bytes, measured on the vanilla skeletons).
+fn decode_phantom(block: usize, ty: &str, raw: &[u8]) -> PhantomInfo {
+    let mut p = PhantomInfo {
+        block,
+        kind: ty.to_string(),
+        shape: None,
+        layer: None,
+        filter_flags: None,
+        group: None,
+        broad_phase: None,
+        transform: None,
+        error: None,
+    };
+    let mut r = Rd::new(block, ty, raw);
+    let res = (|| -> Result<()> {
+        p.shape = Some(r.i32()?);
+        p.layer = Some(r.u8()?);
+        p.filter_flags = Some(r.u8()?);
+        p.group = Some(r.u16()?);
+        r.skip(4)?; // bhkWorldObjectCInfo: unused
+        p.broad_phase = Some(r.u8()?);
+        r.skip(3 + 12 + 8)?; // unused, property, unused
+        let mut m = [0f32; 16];
+        for v in &mut m {
+            *v = r.f32()?;
+        }
+        end_exactly(&r)?;
+        p.transform = Some(m);
+        Ok(())
+    })();
+    if let Err(e) = res {
+        p.error = Some(e.to_string());
+    }
+    p
 }
 
 /// Which node places a collision object (see [`decode_with`]).
@@ -1790,6 +2083,9 @@ pub fn decode_with(nif: &NifFile, frame: FrameNode) -> Collision {
         let t = block_type.as_str();
         if CONSTRAINT_TYPES.contains(&t) {
             out.constraints.push(decode_constraint(i, t, raw));
+        }
+        if t == "bhkSimpleShapePhantom" {
+            out.phantoms.push(decode_phantom(i, t, raw));
         }
         if (t.starts_with("bhk") || t.starts_with("hk"))
             && !KNOWN_TYPES.contains(&t)
@@ -1992,7 +2288,6 @@ mod tests {
     #[test]
     fn degenerate_inputs_give_no_hull() {
         assert!(convex_hull_tris(&[]).is_empty());
-        assert!(convex_hull_tris(&[[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]).is_empty());
         let square = [
             [0.0; 3],
             [1.0, 0.0, 0.0],
@@ -2183,6 +2478,358 @@ mod tests {
         assert_eq!(c.priority, Some(1));
         let c = decode_constraint(10, "bhkHingeConstraint", &raw[..6]);
         assert!(c.error.is_some());
+        assert!(CONSTRAINT_TYPES.contains(&"bhkBreakableConstraint"));
+        // Truncated wrapper: reported, not silent.
+        assert!(
+            decode_constraint(10, "bhkBreakableConstraint", &raw)
+                .error
+                .is_some()
+        );
+    }
+
+    fn words(w: &[u32], tail: &[u8]) -> Vec<u8> {
+        let mut b: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        b.extend_from_slice(tail);
+        b
+    }
+
+    #[test]
+    fn breakable_constraint_decodes_threshold_from_real_bytes() {
+        // Real bytes (review, Batch E). critterbeehive.nif #9, 77 bytes: CInfo
+        // (2, A 8, B 4, prio 1), wrapped type 8 (stiff spring), inner CInfo
+        // (2, -1, -1, 1), stiff spring (pivot A, pivot B, length), threshold
+        // 20.0, remove-when-broken 0.
+        let beehive = words(
+            &[
+                2,
+                8,
+                4,
+                1,
+                8,
+                2,
+                0xffff_ffff,
+                0xffff_ffff,
+                1,
+                0,
+                0xbc35_4139,
+                0x3f13_50f7,
+                0,
+                0x3b97_ea57,
+                0xba16_3ba8,
+                0xbc18_e180,
+                0,
+                0x3d7e_16ae,
+                0x41a0_0000,
+            ],
+            &[0],
+        );
+        assert_eq!(beehive.len(), 77);
+        let c = decode_constraint(9, "bhkBreakableConstraint", &beehive);
+        assert_eq!(c.error, None);
+        assert_eq!(
+            (c.entity_a, c.entity_b, c.priority),
+            (Some(8), Some(4), Some(1))
+        );
+        assert_eq!(c.wrapped_type, Some(8));
+        assert_eq!(c.threshold, Some(20.0));
+        assert_eq!(c.remove_when_broken, Some(false));
+        // trapmace01.nif #87, 73 bytes: wrapped type 0 (ball and socket, two
+        // pivots), threshold 30.0.
+        let mace = words(
+            &[
+                2,
+                0x56,
+                0x1e,
+                1,
+                0,
+                2,
+                0xffff_ffff,
+                0xffff_ffff,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0x3a0a_c29c,
+                0xba8c_2498,
+                0xbe85_49dd,
+                0,
+                0x41f0_0000,
+            ],
+            &[1],
+        );
+        let c = decode_constraint(87, "bhkBreakableConstraint", &mace);
+        assert_eq!(c.error, None);
+        assert_eq!((c.wrapped_type, c.threshold), (Some(0), Some(30.0)));
+        assert_eq!(c.remove_when_broken, Some(true));
+        // A wrong inner size is loud, not a misread threshold: one byte short,
+        // one byte long, and an unknown wrapped type.
+        for bad in [&mace[..72], &[&mace[..], &[0u8][..]].concat()[..]] {
+            assert!(
+                decode_constraint(87, "bhkBreakableConstraint", bad)
+                    .error
+                    .is_some()
+            );
+        }
+        let mut unk = mace.clone();
+        unk[16..20].copy_from_slice(&99u32.to_le_bytes());
+        let c = decode_constraint(87, "bhkBreakableConstraint", &unk);
+        assert!(
+            c.error.as_deref().unwrap_or("").contains("99"),
+            "{:?}",
+            c.error
+        );
+        assert_eq!(c.threshold, None);
+        // Inner sizes for the other wrapped types (nif.xml, bsver > 16): hinge
+        // 128; limited hinge 128 + 12 + motor; prismatic 128 + 12 + motor;
+        // ragdoll 128 + 24 + motor; malleable nests (type, CInfo, data,
+        // strength). Motor: type byte + 0 / 25 / 18 / 17.
+        for (ty, body) in [
+            (1u32, vec![0u8; 128]),
+            (2, [vec![0u8; 140], vec![0]].concat()),
+            (6, [vec![0u8; 140], vec![1], vec![0; 25]].concat()),
+            (7, [vec![0u8; 152], vec![2], vec![0; 18]].concat()),
+            (7, [vec![0u8; 152], vec![3], vec![0; 17]].concat()),
+            (
+                13,
+                [words(&[8, 2, 0, 0, 1], &[]), vec![0; 36], vec![0; 4]].concat(),
+            ),
+        ] {
+            let b = [
+                words(&[2, 4, 6, 1, ty, 2, 4, 6, 1], &[]),
+                body,
+                words(&[0x4120_0000], &[0]),
+            ]
+            .concat();
+            let c = decode_constraint(3, "bhkBreakableConstraint", &b);
+            assert_eq!(c.error, None, "wrapped type {ty}");
+            assert_eq!(c.threshold, Some(10.0), "wrapped type {ty}");
+        }
+    }
+
+    #[test]
+    fn ball_socket_chain_decodes_its_entities() {
+        // nif.xml: num pivots (2 per link), pivot pairs (32 bytes each), tau,
+        // damping, CFM, max error, then bhkConstraintChainCInfo: num chained
+        // entities, the entities, bhkConstraintCInfo. Layout as in the real
+        // trapmace01.nif #31 (24 pivots, 13 entities, 476 bytes).
+        let mut b = words(&[4], &[]);
+        b.extend(vec![0u8; 64]);
+        b.extend(words(
+            &[0x3f80_0000, 0x3f19_999a, 0x324c_cccd, 0x3dcc_cccd],
+            &[],
+        ));
+        b.extend(words(&[3, 6, 8, 10, 2, 6, 8, 1], &[]));
+        let c = decode_constraint(31, "bhkBallSocketConstraintChain", &b);
+        assert_eq!(c.error, None);
+        assert_eq!(c.chained_entities, Some(vec![6, 8, 10]));
+        assert_eq!(
+            (c.entity_a, c.entity_b, c.priority),
+            (Some(6), Some(8), Some(1))
+        );
+        assert!(CONSTRAINT_TYPES.contains(&"bhkBallSocketConstraintChain"));
+        assert!(
+            decode_constraint(31, "bhkBallSocketConstraintChain", &b[..b.len() - 1])
+                .error
+                .is_some()
+        );
+        assert!(
+            decode_constraint(
+                31,
+                "bhkBallSocketConstraintChain",
+                &[b.clone(), vec![0]].concat()
+            )
+            .error
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn simple_shape_phantom_decodes_shape_filter_and_transform() {
+        // Real bytes: atronachflame skeleton.nif #131 (100 bytes): shape 130,
+        // filter (layer 30), world-object CInfo (broad phase 2 = phantom), 8
+        // unused, Matrix44 (Havok column order; translation in floats 12..14).
+        let raw = words(
+            &[
+                0x82,
+                0x1e,
+                0x12c7_6630,
+                0x1aea_1602,
+                0,
+                0,
+                0x8000_0000,
+                0x1309_1b30,
+                0x1309_1b30,
+                0x3f80_0000,
+                0xb3a2_2160,
+                0xa9f3_3222,
+                0,
+                0x33a2_2160,
+                0x3f80_0000,
+                0x3473_3222,
+                0,
+                0x299a_0577,
+                0xb473_3222,
+                0x3f80_0000,
+                0,
+                0x3d1e_fef9,
+                0x3f0d_51fd,
+                0x3f8a_8d71,
+                0,
+            ],
+            &[],
+        );
+        assert_eq!(raw.len(), 100);
+        let p = decode_phantom(131, "bhkSimpleShapePhantom", &raw);
+        assert_eq!(p.error, None);
+        assert_eq!(p.shape, Some(130));
+        assert_eq!(
+            (p.layer, p.filter_flags, p.group),
+            (Some(30), Some(0), Some(0))
+        );
+        assert_eq!(p.broad_phase, Some(2));
+        let t = p.transform.unwrap();
+        assert_eq!(t[0], 1.0);
+        assert_eq!(
+            [t[12], t[13], t[14]],
+            [
+                f32::from_bits(0x3d1e_fef9),
+                f32::from_bits(0x3f0d_51fd),
+                f32::from_bits(0x3f8a_8d71)
+            ]
+        );
+        assert!(
+            decode_phantom(131, "bhkSimpleShapePhantom", &raw[..99])
+                .error
+                .is_some()
+        );
+        assert!(
+            decode_phantom(
+                131,
+                "bhkSimpleShapePhantom",
+                &[raw.clone(), vec![0]].concat()
+            )
+            .error
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn three_point_hull_is_its_triangle_not_a_capsule() {
+        // 3 non-collinear points: Havok's hull is the triangle (inflated by the
+        // radius). Before the review this fell to "< 4 points: empty" and the
+        // degenerate fallback emitted a capsule labelled "collinear points".
+        let t = convex_hull_tris(&[[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        assert_eq!(t.len(), 2, "one triangle, both windings");
+        assert!((t.iter().map(area).sum::<f32>() - 1.0).abs() < 1e-6);
+        // Two distinct points are a segment, one point a point: still empty here
+        // (the caller's radius shell handles them).
+        assert!(convex_hull_tris(&[[0.0; 3], [1.0, 0.0, 0.0]]).is_empty());
+        assert!(convex_hull_tris(&[[0.0; 3]]).is_empty());
+    }
+
+    #[test]
+    fn plane_shape_is_a_quad_clipped_to_its_aabb() {
+        // Real values: slaughterfisheggcluster01_1.nif #2 (the one vanilla
+        // bhkPlaneShape): normal +Z, constant +0.008418838, half extents
+        // (1.675, 1.290, 0.286), centre (0.093, 0.020, -0.008418838). The
+        // constant is exactly -n . centre: Havok's plane is n . x + w = 0
+        // (hkpPlaneShape builds w = -n . centre), so the plane passes through
+        // the AABB centre at z = -0.0084, not z = +0.0084.
+        let t = plane_quad_tris(
+            [0.0, 0.0, 1.0],
+            0.008_418_838,
+            [1.675_337_7, 1.290_248_2, 0.285_75],
+            [0.093_044_5, 0.020_033_455, -0.008_418_838],
+        );
+        assert!(!t.is_empty());
+        for v in t.iter().flatten() {
+            assert!((v[2] + 0.008_418_838).abs() < 1e-6, "plane z {v:?}");
+        }
+        // z = 0 plane, AABB centre (0,0,0), half extents (2,3,1): a 4 x 6 quad.
+        let t = plane_quad_tris([0.0, 0.0, 1.0], 0.0, [2.0, 3.0, 1.0], [0.0; 3]);
+        assert_eq!(t.len() % 2, 0, "both windings");
+        assert!((t.iter().map(area).sum::<f32>() - 2.0 * 24.0).abs() < 1e-3);
+        for v in t.iter().flatten() {
+            assert!(v[0].abs() <= 2.0 + 1e-4 && v[1].abs() <= 3.0 + 1e-4 && v[2].abs() < 1e-5);
+        }
+        // Tilted plane x + z = 0 clipped by the box: stays inside it.
+        let t = plane_quad_tris([1.0, 0.0, 1.0], 0.0, [1.0, 1.0, 1.0], [0.0; 3]);
+        assert!(!t.is_empty());
+        for v in t.iter().flatten() {
+            assert!(v.iter().all(|c| c.abs() <= 1.0 + 1e-4), "{v:?}");
+            assert!((v[0] + v[2]).abs() < 1e-4);
+        }
+        // A plane that misses its box, and bad input, give nothing (the caller
+        // reports it).
+        assert!(plane_quad_tris([0.0, 0.0, 1.0], 10.0, [1.0; 3], [0.0; 3]).is_empty());
+        assert!(plane_quad_tris([0.0; 3], 0.0, [1.0; 3], [0.0; 3]).is_empty());
+        assert!(plane_quad_tris([f32::NAN, 0.0, 1.0], 0.0, [1.0; 3], [0.0; 3]).is_empty());
+    }
+
+    #[test]
+    fn box_like_eight_point_hull_gives_triangles() {
+        // The real daedricmace.nif shape #4 (metres), near-box with jitter.
+        let v = [
+            [5.1999975e-2, 5.922085e-1, -3.412438e-4],
+            [-8.631652e-4, 5.922085e-1, -5.3204406e-2],
+            [5.1999975e-2, 3.4109104e-1, -3.412438e-4],
+            [-2.2228207e-3, 5.922085e-1, 5.3881574e-2],
+            [-8.631652e-4, 3.4109104e-1, -5.3204406e-2],
+            [-2.2228207e-3, 3.4109104e-1, 5.3881574e-2],
+            [-5.508596e-2, 5.922085e-1, 1.0184122e-3],
+            [-5.508596e-2, 3.4109104e-1, 1.0184122e-3],
+        ];
+        assert!(convex_hull_tris(&v).len() >= 12);
+    }
+
+    #[test]
+    fn needle_hull_is_reported_as_a_radius_shell_never_silently_empty() {
+        // The real daedricmace.nif shape #5: 0.49 m long, ~2e-6 m thick.
+        let v = [
+            [-2.897614e-4, 2.7182972e-1, 7.1864796e-4],
+            [-2.901179e-4, 2.7182972e-1, 7.1913877e-4],
+            [-2.897614e-4, -2.1907783e-1, 7.1864796e-4],
+            [-2.9012156e-4, 2.7182972e-1, 7.1815227e-4],
+            [-2.901179e-4, -2.1907783e-1, 7.1913877e-4],
+            [-2.9012156e-4, -2.1907783e-1, 7.1815227e-4],
+            [-2.9163662e-4, 2.7182972e-1, 7.186455e-4],
+            [-2.9163662e-4, -2.1907783e-1, 7.186455e-4],
+        ];
+        assert!(
+            convex_hull_tris(&v).is_empty(),
+            "the hull itself is degenerate"
+        );
+        let (tris, what) = degenerate_hull_shape(&v, 0.05).expect("needle with a radius");
+        assert!(!tris.is_empty());
+        assert_eq!(what, "collinear points");
+        // Orientation and length: the swept segment runs along Y between the
+        // extreme points (y -0.2191 .. 0.2718), inflated by the radius at both
+        // ends and sideways; never wider than the radius around the axis.
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in tris.iter().flatten() {
+            for a in 0..3 {
+                lo[a] = lo[a].min(p[a]);
+                hi[a] = hi[a].max(p[a]);
+            }
+        }
+        assert!((lo[1] - (-0.219_077_83 - 0.05)).abs() < 1e-5, "{lo:?}");
+        assert!((hi[1] - (0.271_829_72 + 0.05)).abs() < 1e-5, "{hi:?}");
+        for a in [0, 2] {
+            assert!(hi[a] - lo[a] <= 0.1 + 1e-5, "axis {a}: {lo:?}..{hi:?}");
+            assert!(hi[a] - lo[a] >= 0.07, "axis {a}: {lo:?}..{hi:?}");
+        }
+        // No usable radius, or junk input: None, so the caller reports it.
+        assert!(degenerate_hull_shape(&v, 0.0).is_none());
+        assert!(degenerate_hull_shape(&v, f32::NAN).is_none());
+        assert!(degenerate_hull_shape(&[], 0.05).is_none());
+        assert!(degenerate_hull_shape(&[[f32::NAN, 0.0, 0.0]], 0.05).is_none());
+        assert_eq!(
+            degenerate_hull_shape(&[[1.0, 1.0, 1.0]; 4], 0.05)
+                .unwrap()
+                .1,
+            "coincident points"
+        );
     }
 
     #[test]

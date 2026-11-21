@@ -567,9 +567,11 @@ pub const STRINGS: [&str; 16] = [
 /// 16 bhkRigidBodyT shape 15, layer 1, t (0,0,1) m, constraints [18]
 /// 17 bhkCollisionObject target 2 body 16
 /// 18 bhkRagdollConstraint (16, 16)   19 bhkMalleableConstraint (16, 22)
-/// 20 bhkSimpleShapePhantom (a Havok block this decoder does not know)
+/// 20 bhkAabbPhantom (a Havok block this decoder does not know; was
+///    bhkSimpleShapePhantom until 1.4.0 decoded that one)
 /// 21 bhkCollisionObject target 0 (wrong) body 22
 /// 22 bhkRigidBody shape 23 layer 4   23 bhkSphereShape r 1 m material 0x99
+/// 24 bhkSimpleShapePhantom shape 23, layer 30, t (1,2,3) m
 /// ```
 pub fn extra_collision_mesh(bs: u32) -> Vec<u8> {
     let mut inv = Vec::new();
@@ -651,10 +653,37 @@ pub fn extra_collision_mesh(bs: u32) -> Vec<u8> {
         collision_object("bhkCollisionObject", 2, 16),
         constraint("bhkRagdollConstraint", None, 16, 16),
         constraint("bhkMalleableConstraint", Some(7), 16, 22),
-        extra("bhkSimpleShapePhantom", vec![0u8; 16]),
+        extra("bhkAabbPhantom", vec![0u8; 16]),
         collision_object("bhkCollisionObject", 0, 22),
         rigid_body("bhkRigidBody", 23, 4, [0.0; 3], &[]),
         sphere_shape(0x99, 1.0),
+        simple_shape_phantom(23, 30, [1.0, 2.0, 3.0]),
     ];
     build(bs, &STRINGS, &blocks)
+}
+
+/// `bhkSimpleShapePhantom` (100 bytes, the vanilla layout): shape ref, Havok
+/// filter (layer), world-object CInfo (broad phase 2), 8 unused, Matrix44
+/// (identity rotation columns, translation `t` in floats 12..14).
+pub fn simple_shape_phantom(shape: i32, layer: u8, t: [f32; 3]) -> Blk {
+    let mut b = Vec::new();
+    i(&mut b, shape);
+    b.extend_from_slice(&[layer, 0, 0, 0]);
+    b.extend_from_slice(&[0; 4]);
+    b.extend_from_slice(&[2, 0, 0, 0]);
+    b.extend_from_slice(&[0; 8]);
+    u(&mut b, 0x8000_0000);
+    b.extend_from_slice(&[0; 8]);
+    for col in 0..3 {
+        for row in 0..4 {
+            f(&mut b, if row == col { 1.0 } else { 0.0 });
+        }
+    }
+    for c in [t[0], t[1], t[2], 0.0] {
+        f(&mut b, c);
+    }
+    Blk {
+        ty: "bhkSimpleShapePhantom",
+        body: b,
+    }
 }

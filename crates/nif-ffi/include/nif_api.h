@@ -3,7 +3,8 @@
  * for the C++ plugin editor.  Hand-written; the contract is this file plus the
  * exported functions.  A Rust test fails if the two drift.
  *
- * Target: x86_64-pc-windows-msvc, dynamic CRT (/MD).  No DLL beyond system ones.
+ * Target: x86_64-pc-windows-msvc, dynamic CRT (/MD) by default; static CRT
+ * (/MT) on request, see "Static CRT" below.  No DLL beyond system ones.
  * Thread safety: no global mutable state; call from any number of threads.
  * No panic crosses the boundary (every export is wrapped in catch_unwind).
  *
@@ -12,6 +13,16 @@
  * 2026-11-20 (x86_64-pc-windows-msvc):
  *   kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib /defaultlib:msvcrt
  * (msvcrt is the dynamic CRT, /MD).
+ * Static CRT (/MT): build the library with RUSTFLAGS=-C target-feature=+crt-static
+ * (or CARGO_ENCODED_RUSTFLAGS, or rustflags for [target.x86_64-pc-windows-msvc]
+ * in the CONSUMER's own .cargo/config.toml; this repo carries no such config),
+ * into its OWN target dir, never mixed with a /MD build.  The staticlib then
+ * should ask for libcmt instead of msvcrt (/MT consumers only; see the README
+ * for the measured native-static-libs line).  The check is
+ * tests/c_smoke/build_and_run.bat mt (smoke.cpp /MT, and dumpbin finds no
+ * dynamic CRT import in the exe).  Nothing but plain bytes and nif_free() crosses the
+ * boundary, so a CRT mismatch would not corrupt memory, but /MT + /MD in one
+ * exe duplicates CRT state and links with LNK4098 warnings: match them.
  * All of these are system libraries; no extra DLL ships with the exe.
  * Size: the release .lib is ~14 MB because the workspace release profile
  * keeps line-table debug info.  Build without it, without editing the
@@ -46,7 +57,7 @@ extern "C" {
 #endif
 
 /* Must equal the string nif_version() returns (a Rust test checks this). */
-#define NIF_API_VERSION "nif-ffi 1.3.0"
+#define NIF_API_VERSION "nif-ffi 1.4.0"
 
 /* ---- return codes ------------------------------------------------------- */
 #define NIF_OK                      0 /* success                                   */

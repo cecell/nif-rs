@@ -9,6 +9,13 @@ adds the `EXTRA_DATA` and `COLLISION` sections (flag bits 0x20 / 0x40).
 Batch C (version 1.2.0) adds `nif_replace_strings` (see below) and return codes
 8 `NIF_ERR_NOT_REPRESENTABLE` and 9 `NIF_ERR_INVALID_MAP`.
 
+Batch E (version 1.4.0): `BSLODTriShape` decoded; a shape-like block the library
+does not decode is reported in `bounds.skipped` ("unsupported shape type T");
+`effect_greyscale_texture` in TEXTURES; `bhkBreakableConstraint` (with its
+threshold), `bhkBallSocketConstraintChain`, `bhkSimpleShapePhantom` (new
+`collision.phantoms`), `bhkPlaneShape` and degenerate convex hulls decoded /
+reported; the /MT build recipe below.
+
 ## Build and link
 
 `cargo build --release -p nif-ffi` -> `.cargo-target/release/nif_ffi.lib`.
@@ -34,6 +41,38 @@ agent sandbox that built this could neither pass `--config` nor keep an
 environment variable between commands). The linker drops unreferenced code
 either way; what ends up in the exe is a small fraction of the `.lib`.
 Native libraries to link: see `nif_api.h`.
+
+**C runtime (1.4.0): /MD by default, /MT on request.** A plain build asks for
+the dynamic CRT (`/defaultlib:msvcrt`). A consumer that links /MT builds the
+library as a static-CRT build, which asks for `libcmt`:
+
+```
+RUSTFLAGS=-C target-feature=+crt-static   (or CARGO_ENCODED_RUSTFLAGS)
+cargo build --release -p nif-ffi --target-dir <its own dir>
+```
+
+or, permanently, in the CONSUMER's own `.cargo/config.toml`:
+
+```toml
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+```
+
+(this repo carries no such config; `RUSTFLAGS` in the environment replaces
+config rustflags, it does not add to them). Use a separate target dir per
+flavour: the two do not share artifacts and cargo would rebuild everything on
+every switch. `tests/c_smoke/build_and_run.bat mt` does exactly this (target
+dir `<target>-mt`, smoke.cpp `/MT`) and then checks with `dumpbin /dependents`
+that the exe imports no dynamic CRT DLL. **Status: the `mt` mode of the .bat
+is written but NOT run by the agent that wrote it** (cargo rustc and a shell
+launch of the exe were denied in its sandbox), so the
+`--print native-static-libs` output of the two flavours is not measured here;
+run `build_and_run.bat` and `build_and_run.bat mt` once. (The review fixed a
+cmd delayed-expansion bug in the first `mt` draft: `CARGO_TARGET_DIR` was set
+inside a `( )` block from `%TD%`, which expands when the block is parsed, so
+cargo built into the /MD target dir while `cl` linked from `<target>-mt`.) Mixing a /MT exe with
+the /MD library works (nothing but plain bytes and `nif_free` crosses the
+boundary) but links both CRTs; matching them is cleaner.
 
 ## Behaviour
 
@@ -135,7 +174,37 @@ Decisions (deliberate, verified where stated):
    in `aabb`, flagged `"hidden": true`, and excluded from `aabb_visible_only`.
 6. **Skipped reasons:** `no_vertices`, `non_finite_vertices`,
    `particle_system_no_decoded_geometry`, `scene_graph_depth_exceeded`
-   (`block` null).
+   (`block` null), and (1.4.0) `unsupported shape type <T>` for a block whose
+   type derives from NiGeometry / BSTriShape in nif.xml and is not decoded
+   (`NiParticles`, `NiAutoNormalParticles`, `NiParticleMeshes`,
+   `NiMeshParticleSystem`, `NiRotatingParticles`, `NiClod`, `NiLines`,
+   `NiScreenElements`, `BSSegmentedTriShape`). A shape-like block is never
+   silently absent: it is in `shapes` or in `skipped`. The lists are
+   `nif_ffi::inspect::HANDLED_SHAPE_TYPES` / `UNSUPPORTED_SHAPE_TYPES`;
+   `tests/batch_e.rs::corpus_sweep_all_sections` derives the family from nif.xml
+   and asserts every type seen is in one of them and every such block is covered.
+7. **BSLODTriShape** (1.4.0) is `NiTriShape` + three LOD sizes (nif.xml); its
+   geometry is in its `NiTriShapeData`. Decoded like `NiTriShape` for
+   bounds / textures / strings / vbo / intersect. The LOD sizes are not exposed.
+8. **Known data: non-finite vertices.** 4 vanilla meshes
+   (`meshes\effects\irkngthandpipeexplosion.nif`,
+   `meshes\magic\explosionatronachstormattack.nif`, `explosionilusiondark01.nif`,
+   `meshes\magic\tg08irkngthandmercershockwave.nif`) report `non_finite_vertices`.
+   Real data, not a decode misalignment: each has one `BSTriShape`
+   `lightRays:0` (297 vertices) whose EVERY vertex position is NaN. Read by hand
+   from the file bytes (review, hex dump, no decoder involved) in
+   `irkngthandpipeexplosion.nif`, block #143 at file offset 0x3738: bounding
+   sphere centre NaN NaN NaN (0x3780), vertex desc `0x0003B00007650408` (0x379C:
+   32 bytes per vertex; vertex, UV, normal, tangent, colours; SSE positions are
+   always f32), 384 triangles, 297 vertices, data size 0x2E20 = 297 * 32 + 384 * 6
+   exactly, so the vertex stride is not in doubt. Vertex 0 at 0x37AC is
+   `00 00 c0 ff` x 3 (`ffc00000`, quiet NaN) followed by a finite bitangent X,
+   half-float UV (`4b3a c53a`), normal / tangent bytes and colour; vertex 1 at
+   0x37CC the same. Its parent NiNode (name index 7, a controller, file offset
+   0x3700) has an all-NaN rotation (`00 00 c0 ff` x 9, then scale 1.0) -- that
+   is the "first NaN run" in the file, NOT the vertex data. The other shapes of
+   those meshes decode finite. The shape is skipped; presumably the game only
+   shows it through its animated parent.
 
 ### `textures`
 
@@ -150,10 +219,17 @@ Array, one entry per shape in file (block index) order, no de-duplication:
   "material_path": "<shader_name if it ends .bgsm/.bgem>" | null,
   "texture_set_block": i | null,
   "slots": [ { "slot": 0, "path": "..." } ],
-  "effect_source_texture": "..." | null }
+  "effect_source_texture": "..." | null,
+  "effect_greyscale_texture": "..." | null }
 ```
 
-`slots` lists every slot, empty ones included.
+`slots` lists every slot, empty ones included. `effect_greyscale_texture`
+(1.4.0) is the effect shader's Greyscale Texture (found by the structural
+walk). Same convention as `effect_source_texture`: null for a lighting
+shader, when the shader does not walk, AND when the effect shader's slot is
+empty (a 1.4.0 review change: the first draft reported `""` for an empty slot
+while `effect_source_texture` reports null for one). It is also in `vbo_layout` shapes' `textures`.
+Shapes of type `BSLODTriShape` (1.4.0) are listed like any other.
 
 ### `strings`
 
@@ -284,7 +360,13 @@ objects by the target pointer, see decision 2):
                  "materials": [ { "material": n | null, "material_hex": "0x..." | null, "triangles": n } ],
                  "bad_index_triangles": n, "unsupported": [ "" ] } ],
   "constraints": [ { "block": i, "type": "bhkRagdollConstraint", "entity_a": i | null, "entity_b": i | null,
-                     "priority": n | null, "wrapped_type": n | null, "error": null | "" } ],
+                     "priority": n | null, "wrapped_type": n | null,
+                     "threshold": 0.0 | null, "remove_when_broken": false | null,
+                     "chained_entities": [ i ] | null, "error": null | "" } ],
+  "phantoms": [ { "block": i, "type": "bhkSimpleShapePhantom", "shape": i | null,
+                  "layer": n | null, "layer_name": "" | null, "filter_flags": n | null,
+                  "group": n | null, "broad_phase": n | null,
+                  "transform": [ 16 floats ] | null, "error": null | "" } ],
   "unknown_blocks": [ { "block": i, "type": "" } ] }
 ```
 
@@ -342,14 +424,73 @@ Decisions:
 6. **Unknown shape types** are reported (`decoded: false`, a note, a line in
    `unsupported`) and never fatal; any `bhk*` / `hk*` block type the decoder does
    not recognise is listed in `unknown_blocks`.
+   **1.4.0:** `bhkPlaneShape` is decoded (nif.xml: material, 12 unused bytes,
+   plane normal, plane constant, AABB half extents, AABB centre; Havok metres).
+   The plane is `normal . x + constant = 0` (Havok's hkpPlaneShape stores
+   `w = -normal . centre`; fixed in review: the first draft used
+   `normal . x = constant`, which mirrors the plane through the origin. The one
+   vanilla plane, `slaughterfisheggcluster01_1.nif` #2, has constant
+   +0.008418838 and AABB centre z -0.008418838, i.e. exactly `-n . centre`).
+   It is reported as the plane CLIPPED to its AABB: a bounded polygon fan
+   (Sutherland-Hodgman against the six box faces), emitted with both windings
+   because a plane has no thickness; a plane that misses its own box, or has a
+   zero / non-finite normal, gives no triangles and a line in `unsupported`.
+   **Effect on `occluder-solver` (measured, vanilla BSAs):** Batch E adds
+   triangles to exactly ONE solid-layer object, this plane (layer 1 STATIC,
+   4 triangles, a flat quad at z -0.589 units); the 3 needle capsules below
+   are all on layer WEAPON (not solid), so they do not reach the solid-layer
+   input. Pinned by `tests/batch_e_probe.rs` (ignored).
+   **Degenerate convex hulls:** the hull of the stored vertices is empty when
+   they are coincident or collinear within 1e-5 of their extent. Measured on
+   the 3 vanilla meshes (`meshes\weapons\daedric\daedricmace.nif`,
+   `1stpersondaedricmace.nif`, `1stpersondaedricwaraxe.nif`): the shape that fails
+   is not a box-like 8-point hull (that one, e.g. daedricmace shape #4, hulls
+   fine) but a needle, 0.49 m long and ~2e-6 m thick (the 8 points differ by
+   ~2e-6 m across), i.e. a segment. Havok collides with it as a segment inflated
+   by the shape's convex radius, so that is emitted: a capsule of that radius
+   between the two extreme points (a sphere for coincident points), with the
+   `shape_tree` node `note` `degenerate hull (8 verts, collinear points):
+   emitted as the convex radius shell`. No usable radius (<= 0, NaN) or
+   non-finite vertices: still empty, but with a reason in `unsupported`. A
+   truly degenerate hull is never silently empty. Only collinear / coincident
+   sets take this path: 3 non-collinear points are a flat triangle (fixed in
+   review; the first draft sent any set of fewer than 4 points to the capsule
+   path, labelled "collinear points"). Non-degenerate hulls are still emitted
+   WITHOUT the convex radius (the stored vertices, as before 1.4.0).
 7. **Constraints** (ragdoll, hinge, limited hinge, ball-and-socket, malleable,
-   prismatic, stiff spring) report the type, the two entity refs (rigid body
-   block indices) and the priority; pivots / limits are not decoded. A
-   `bhkMalleableConstraint` starts with its own `bhkConstraintCInfo` like every
-   constraint; `wrapped_type` is the `hkConstraintType` that follows it (fixed in
-   review: Batch B read the type first, shifting every field by 4 bytes).
-   `bhkBallSocketConstraintChain` (3 real blocks) has a different layout and is
-   listed in `unknown_blocks`.
+   breakable, ball-socket chain, prismatic, stiff spring) report the type, the
+   two entity refs (rigid body block indices) and the priority; pivots / limits
+   are not decoded. A `bhkMalleableConstraint` starts with its own
+   `bhkConstraintCInfo` like every constraint; `wrapped_type` is the
+   `hkConstraintType` that follows it (fixed in review: Batch B read the type
+   first, shifting every field by 4 bytes). **1.4.0:** `bhkBreakableConstraint`
+   = CInfo, then `bhkWrappedConstraintData` (`wrapped_type`, the inner CInfo,
+   the type's data), then `threshold` (float; larger = harder to break) and
+   `remove_when_broken`. The inner data's size follows from `wrapped_type`
+   (nif.xml, Skyrim layouts: ball-and-socket 32, hinge 128, limited hinge /
+   prismatic 140 + motor, ragdoll 152 + motor, stiff spring 36, malleable
+   nested; motor = type byte + 0 / 25 / 18 / 17) and the block must end exactly
+   after `remove_when_broken`, else `error` (and no threshold). Measured: the
+   vanilla blocks are 77 bytes (stiff spring, threshold 20) and 73 bytes
+   (ball-and-socket, threshold 30). `bhkBallSocketConstraintChain` (1.4.0) is
+   in `constraints` too: `chained_entities` lists the chain's rigid bodies in
+   order, `entity_a` / `entity_b` / `priority` come from its trailing
+   `bhkConstraintCInfo`; it must also end exactly. `threshold` /
+   `remove_when_broken` / `chained_entities` are null for other types.
+   **Phantoms (1.4.0).** `bhkSimpleShapePhantom` (the vanilla skeletons'
+   character-controller volumes, nif.xml: shape ref, Havok filter, world-object
+   CInfo, 8 unused bytes, Matrix44; 100 bytes, must end exactly) is listed in
+   `phantoms`, no longer in `unknown_blocks`. `transform` is the 16 floats in
+   file order: Havok column order, floats 0-2 / 4-6 / 8-10 the rotation
+   columns, 12-14 the translation in Havok metres. A phantom is NOT turned
+   into triangles: it is non-physical, it has no rigid body (its collision
+   object still carries the `body ... is bhkSimpleShapePhantom, not a rigid
+   body` line in `unsupported`), and `occluder-solver` consumes the triangles.
+   Count note for consumers: the library reports one entry per BLOCK; a
+   skeleton carries two phantoms, so a per-block count exceeds a per-mesh one.
+   Measured on the vanilla BSAs: 185 phantom blocks in 169 meshes (the
+   consumer's 169 is meshes), and 6 `bhkBallSocketConstraintChain` blocks in
+   5 meshes (`traptripwire01.nif` has two).
 8. **Caps.** At most 1,048,576 collision triangles per file (the rest are
    dropped, with a line in `unsupported`), 4,096 vertices per convex hull,
    4,096 shape visits per object and 50,000 per file.
@@ -623,7 +764,8 @@ Attribute facts (checked by `real_vbo_attribute_checks` over 1,000 loose meshes,
                               "shader_block": 0, "shader_block_type": "", "shader_type": 0,
                               "shader_name": "", "material_path": "", "texture_set_block": 0,
                               "slots": [ { "slot": 0, "path": "" } ],
-                              "effect_source_texture": "" },
+                              "effect_source_texture": "",
+                              "effect_greyscale_texture": "" },
                 "shader": { "block": 0, "type": "", "shader_type": 0, "flags1": 0, "flags2": 0,
                             "uv_offset": [0, 0], "uv_scale": [1, 1] },
                 "alpha": { "block": 0, "flags": 0, "threshold": 0 },
