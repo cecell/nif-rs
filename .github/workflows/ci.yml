@@ -1,0 +1,30 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup show
+      - name: Build nif-ffi
+        run: cargo build --release --locked -p nif-ffi --target x86_64-pc-windows-msvc
+      - name: Test
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup show
+      - name: Build nif-ffi
+        run: cargo build --release --locked -p nif-ffi --target x86_64-unknown-linux-gnu
+      - name: Test
+        run: cargo test --locked --target x86_64-unknown-linux-gnu
